@@ -129,6 +129,7 @@ adb shell su -c "/data/local/tmp/rurictl rmmod 1"
 ## 文档导航
 
 - [NS-EL2 模块与 WebUI 开发指南](./docs/MODULE_SDK.md)
+- [AI / LLM 编程代理指南（`AGENTS.md`）](./AGENTS.md)
 - [贡献指南](./CONTRIBUTING.md)
 
 ---
