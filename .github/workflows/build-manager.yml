@@ -1,0 +1,77 @@
+name: Build Manager & Sample Module
+
+on:
+  workflow_dispatch:
+  workflow_call:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  build-manager:
+    name: Build RuriHV Manager APK, Sample Module & CLI
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout RuriHV
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Install Android SDK, NDK & CMake
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMGR="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMGR" --licenses >/dev/null || true
+          "$SDKMGR" --install "ndk;28.2.13676358" "cmake;3.22.1" "platforms;android-36" "build-tools;36.0.0"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Build Sample NS-EL2 Module (`hello-el2.zip`)
+        run: |
+          python3 modules/pack_modules.py --out-dir dist/modules
+          python3 tools/audit_el2_modules.py
+
+      - name: Build Rust Bridge (`librurihv_bridge.so`) & Static `rurictl` CLI
+        run: |
+          NDK_LLVM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_LLVM/aarch64-linux-android28-clang"
+          export CC_aarch64_linux_android="$NDK_LLVM/aarch64-linux-android28-clang"
+          cargo build --release --target aarch64-linux-android --manifest-path bridge/Cargo.toml
+          mkdir -p manager/app/src/main/jniLibs/arm64-v8a dist/cli
+          cp bridge/target/aarch64-linux-android/release/librurihv_bridge.so \
+             manager/app/src/main/jniLibs/arm64-v8a/librurihv_bridge.so
+          "$NDK_LLVM/llvm-strip" --strip-unneeded manager/app/src/main/jniLibs/arm64-v8a/librurihv_bridge.so
+
+          "$NDK_LLVM/aarch64-linux-android28-clang" -std=c11 -static -O2 -Wall -Wextra -Werror \
+            tools/rurictl.c -o dist/cli/rurictl-arm64
+          "$NDK_LLVM/llvm-strip" dist/cli/rurictl-arm64
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build RuriHV Manager APK
+        working-directory: ./manager
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleRelease
+          mkdir -p ../dist/manager
+          cp app/build/outputs/apk/release/*.apk ../dist/manager/RuriHV-Manager.apk
+
+      - name: Upload Manager, Sample Module & CLI
+        uses: actions/upload-artifact@v4
+        with:
+          name: RuriHV-Manager-and-SDK
+          path: |
+            dist/manager/RuriHV-Manager.apk
+            dist/modules/hello-el2.zip
+            dist/cli/rurictl-arm64
+            patches/*.patch

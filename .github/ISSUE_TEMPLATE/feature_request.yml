@@ -1,0 +1,17 @@
+name: Feature Request
+description: Propose an enhancement to RuriHV NS-EL2 Module SDK, GKI Core, or Manager
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Clear description of the proposed capability or API addition.
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed Design / UAPI Impact
+      description: How this fits within `uapi/abi.h` or `uapi/el2_module.h` while keeping the core module-agnostic.

@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# RuriHV GKI 2.0 defconfig fragment (merge with arch/arm64/configs/gki_defconfig)
+CONFIG_RURIHV=y
+CONFIG_RURIHV_XOM_S2=y
+# CONFIG_RURIHV_MISCDEV is not set

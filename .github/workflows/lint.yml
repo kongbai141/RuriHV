@@ -1,0 +1,40 @@
+name: Lint & Integrity Checks
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  verify-framework:
+    name: Verify Rust Bridge, EL2 ELF Loader & Standalone Patch
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout RuriHV
+        uses: actions/checkout@v4
+
+      - name: Install Clang & LLD (AArch64 Cross)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm python3
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust Bridge Unit Tests & BTF Inspector Check
+        run: |
+          cargo test --manifest-path bridge/Cargo.toml
+          cargo check --manifest-path tools/btf-inspect/Cargo.toml
+
+      - name: Build & Dry-Run Audit Sample NS-EL2 Module (`hello_el2.ko`)
+        run: |
+          python3 modules/pack_modules.py --out-dir dist/modules
+          python3 tools/audit_el2_modules.py
+
+      - name: Verify Standalone GKI Patch Header Integrity
+        run: |
+          test -s patches/android17-6.18-gki-hooks.patch
+          test -s patches/android17-6.18-rurihv-standalone.patch
+          git apply --stat patches/android17-6.18-rurihv-standalone.patch

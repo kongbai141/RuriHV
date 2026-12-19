@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+RURIHV_DRV_DIR := $(realpath $(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+
+ifneq ($(wildcard $(srctree)/$(src)/.bundled/uapi/abi.h),)
+RURIHV_INC_ROOT := $(srctree)/$(src)/.bundled
+ccflags-y += -DRURIHV_IN_TREE_BUNDLE -I$(RURIHV_INC_ROOT)
+else ifneq ($(wildcard $(src)/.bundled/uapi/abi.h),)
+RURIHV_INC_ROOT := $(src)/.bundled
+ccflags-y += -DRURIHV_IN_TREE_BUNDLE -I$(RURIHV_INC_ROOT)
+else
+RURIHV_INC_ROOT := $(realpath $(RURIHV_DRV_DIR)/..)
+ccflags-y += -I$(RURIHV_INC_ROOT)
+endif
+
+ifdef KBUILD_EXTMOD
+RURIHV_BUILD_MODE := m
+else
+RURIHV_BUILD_MODE := $(CONFIG_RURIHV)
+endif
+
+ifeq ($(RURIHV_BUILD_MODE),y)
+# Built-in GKI 2.0 mode: verify setup.sh / standalone patch hooks at compile time.
+ifneq ($(shell grep -q -F "rurihv_handle_prctl" $(srctree)/kernel/sys.c 2>/dev/null; echo $$?),0)
+$(error RuriHV prctl hook missing in kernel/sys.c! Apply patches/android17-6.18-gki-hooks.patch or run kernel/setup.sh)
+endif
+ifneq ($(shell grep -q -F "RURIHV_EL2_BEGIN" $(srctree)/arch/arm64/kvm/hyp/nvhe/Makefile 2>/dev/null; echo $$?),0)
+$(error RuriHV EL2 rule missing in arch/arm64/kvm/hyp/nvhe/Makefile! Apply patches/android17-6.18-gki-hooks.patch or run kernel/setup.sh)
+endif
+
+obj-y += rurihv_drv.o
+endif
+
+ifeq ($(RURIHV_BUILD_MODE),m)
+# Loadable pKVM module mode (`rurihv.ko` via Android DDK)
+obj-m += rurihv.o
+rurihv-y := rurihv_drv.o hyp/kvm_nvhe.o
+clean-files := hyp/hyp.lds hyp/hyp-reloc.S
+
+$(obj)/hyp/kvm_nvhe.o: FORCE
+	$(Q)$(MAKE) $(build)=$(obj)/hyp $(obj)/hyp/kvm_nvhe.o
+endif

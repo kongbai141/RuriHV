@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RuriHV</string>
+
+    <string name="nav_home">Home</string>
+    <string name="nav_scope">Scope</string>
+    <string name="nav_modules">Modules</string>
+    <string name="nav_settings">Settings</string>
+
+    <string name="dialog_ok">OK</string>
+    <string name="dialog_cancel">Cancel</string>
+
+    <!-- Home -->
+    <string name="home_working">Working</string>
+    <string name="home_inactive">Inactive</string>
+    <string name="home_inactive_desc">EL2 hypervisor bridge unavailable</string>
+    <string name="home_short_info">Scope: %1$d · Modules: %2$d</string>
+    <string name="home_version_info">Version Info</string>
+    <string name="home_device_model">Device</string>
+    <string name="home_kernel">Kernel</string>
+    <string name="home_android_version">Android Version</string>
+    <string name="home_manager_version">Manager Version</string>
+    <string name="home_status_info">Status</string>
+    <string name="home_selinux_status">SELinux Status</string>
+    <string name="selinux_enforcing">Enforcing</string>
+    <string name="selinux_permissive">Permissive</string>
+    <string name="selinux_unknown">Unknown</string>
+    <string name="home_active_slot">Active Slot</string>
+    <string name="home_s2_pool">Stage-2 Pool</string>
+    <string name="home_s2_pool_val">%1$d / %2$d pages</string>
+    <string name="home_watch_status">Context Watch</string>
+    <string name="home_watch_active">Active (%1$s)</string>
+    <string name="home_watch_idle">Idle</string>
+
+    <!-- Scope -->
+    <string name="scope_search_placeholder">Search apps</string>
+    <string name="scope_menu_enforce">Enforce Allowlist</string>
+    <string name="scope_menu_show_system">Show System Apps</string>
+    <string name="scope_menu_only_allowed">Authorized Only</string>
+    <string name="scope_empty">No matching apps</string>
+
+    <!-- Modules -->
+    <string name="modules_search_placeholder">Search modules</string>
+    <string name="modules_version">Version</string>
+    <string name="modules_author">Author</string>
+    <string name="modules_empty">No modules installed</string>
+    <string name="modules_search_empty">No matching modules</string>
+    <string name="modules_menu_install_path">Install from path</string>
+    <string name="modules_menu_reseed">Restore built-in modules</string>
+    <string name="modules_path_dialog_title">Install from path</string>
+    <string name="modules_path_label">Path (.zip / .ko)</string>
+    <string name="modules_uninstall_title">Uninstall Module</string>
+    <string name="modules_uninstall_confirm">Uninstall %1$s?</string>
+    <string name="modules_installed_toast">Loaded: %1$s (#%2$d)</string>
+    <string name="modules_uninstalled_toast">Uninstalled: %1$s</string>
+    <string name="modules_failed_toast">Failed: %1$s</string>
+
+    <!-- Settings -->
+    <string name="settings_group_config">Configuration</string>
+    <string name="settings_autoload_title">Auto-load on startup</string>
+    <string name="settings_autoload_desc">Load enabled EL2 modules automatically</string>
+    <string name="settings_scope_title">Allowlist Isolation</string>
+    <string name="settings_scope_desc">Restrict EL2 modules to authorized apps</string>
+
+    <string name="settings_group_appearance">Appearance</string>
+    <string name="settings_floating_bar_title">Floating Bottom Bar</string>
+    <string name="settings_floating_bar_desc">Use centered capsule bottom bar</string>
+    <string name="settings_dynamic_color_title">Dynamic Color</string>
+    <string name="settings_dynamic_color_desc">Follow wallpaper theme colors</string>
+    <string name="settings_nav_badge_title">Navigation Badges</string>
+    <string name="settings_nav_badge_desc">Show authorized app and module counts</string>
+
+    <string name="settings_group_tools">Tools</string>
+    <string name="settings_events_title">Event Log</string>
+    <string name="settings_events_desc">Shared ring records (%1$d)</string>
+    <string name="settings_events_empty">No events recorded</string>
+    <string name="settings_poll_ring">Poll</string>
+    <string name="settings_clear_ring">Clear</string>
+    <string name="settings_unload_all_title">Unload All Modules</string>
+    <string name="settings_unload_all_desc">Unload all active EL2 modules</string>
+    <string name="settings_unload_all_confirm">Unload all active modules from EL2?</string>
+    <string name="settings_unload_all_done">Unloaded all EL2 modules</string>
+    <string name="settings_export_btf_title">Export BTF Offsets</string>
+    <string name="settings_export_btf_desc">Save kernel BTF and KCFI JSON</string>
+    <string name="settings_export_done">Saved to %1$s</string>
+
+    <string name="settings_group_about">About</string>
+    <string name="settings_about_version">v1.0.0 · Core ABI v%1$d</string>
+    <string name="settings_github_title">GitHub</string>
+    <string name="settings_github_url">https://github.com/kongbai141/RuriHV</string>
+</resources>

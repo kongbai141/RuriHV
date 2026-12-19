@@ -1,0 +1,17 @@
+[package]
+name = "rurihv-bridge"
+version = "0.2.0"
+edition = "2021"
+license = "GPL-2.0-only"
+description = "RuriHV NS-EL2 Hypervisor Framework user-space prctl transport, module manager, and SPSC event ring consumer"
+
+[lib]
+name = "rurihv_bridge"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1

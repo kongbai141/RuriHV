@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EL2 Probe</title>
+  <style>
+    :root {
+      --bg: var(--surfaceContainer, #181c22);
+      --surface: var(--surfaceBright, #22262e);
+      --surface-hi: var(--surfaceContainerHigh, #2d323b);
+      --text: var(--onSurface, #e2e2e9);
+      --muted: var(--onSurfaceVariant, #c3c6cf);
+      --primary: var(--primaryColor, #9fcaff);
+      --on-primary: var(--onPrimaryColor, #003258);
+    }
+    body { margin: 0; padding: 14px; font-family: system-ui, sans-serif; background: var(--bg); color: var(--text); }
+    .card { background: var(--surface); border-radius: 16px; padding: 16px; margin-bottom: 12px; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    input { flex: 1; background: var(--surface-hi); color: var(--text); border: none; border-radius: 99px; padding: 10px 14px; font-size: 13px; outline: none; }
+    button { background: var(--primary); color: var(--on-primary); border: none; border-radius: 99px; padding: 10px 16px; font-weight: 600; font-size: 13px; cursor: pointer; }
+    pre { background: var(--surface-hi); border-radius: 12px; padding: 12px; font-size: 12.5px; overflow-x: auto; margin: 12px 0 0 0; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="row">
+      <button id="btnQueryEl">查询特权级与核心</button>
+    </div>
+    <div class="row" style="margin-top:10px;">
+      <input id="inpArg" value="0x1122334455667788" placeholder="64位十六进制参数" />
+      <button id="btnEcho">回显测试</button>
+    </div>
+    <pre id="outBox">就绪</pre>
+  </div>
+  <script>
+    const bridge = window.rurihv;
+    const out = document.getElementById("outBox");
+    function getMyModId() {
+      return bridge && bridge.currentModuleEl2Id ? bridge.currentModuleEl2Id() : 0;
+    }
+    document.getElementById("btnQueryEl").onclick = () => {
+      const id = getMyModId();
+      if (!id) { out.textContent = "模块未启用"; return; }
+      const res = JSON.parse(bridge.modCallJson(id, 0, "0"));
+      const raw0 = BigInt(res.result0 || "0x0");
+      out.textContent =
+        `ID        #${id}\n` +
+        `CurrentEL EL${Number(raw0 >> 32n)}\n` +
+        `CPU       #${Number(raw0 & 0xffffffffn)}\n` +
+        `计数      ${BigInt(res.result1 || "0x0")}`;
+    };
+    document.getElementById("btnEcho").onclick = () => {
+      const id = getMyModId();
+      if (!id) { out.textContent = "模块未启用"; return; }
+      const arg = document.getElementById("inpArg").value.trim().replace(/^0x/i, "");
+      const res = JSON.parse(bridge.modCallJson(id, 1, arg));
+      out.textContent =
+        `ID        #${id}\n` +
+        `状态      EL${res.status}\n` +
+        `返回值    ${res.result0}`;
+    };
+  </script>
+</body>
+</html>

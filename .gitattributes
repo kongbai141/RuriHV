@@ -1,0 +1,6 @@
+* text=auto
+*.sh text eol=lf
+*.patch text eol=lf
+*.fragment text eol=lf
+*.lds text eol=lf
+gradlew text eol=lf

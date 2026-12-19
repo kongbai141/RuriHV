@@ -1,0 +1,5353 @@
+diff --git a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
+index dc1669b..e7ece66 100644
+--- a/arch/arm64/kernel/process.c
++++ b/arch/arm64/kernel/process.c
+@@ -786,6 +786,17 @@ struct task_struct *__switch_to(struct task_struct *prev,
+ 	trace_android_vh_is_fpsimd_save(prev, next);
+ 
+ 	/* the actual thread switch */
++/* RURIHV_SWITCH_BEGIN */
++#ifdef CONFIG_RURIHV
++	{
++		extern bool rurihv_watch_active;
++		extern void rurihv_on_task_switch(struct task_struct *p,
++						   struct task_struct *n);
++		if (unlikely(READ_ONCE(rurihv_watch_active)))
++			rurihv_on_task_switch(prev, next);
++	}
++#endif
++/* RURIHV_SWITCH_END */
+ 	last = cpu_switch_to(prev, next);
+ 
+ 	return last;
+diff --git a/arch/arm64/kvm/hyp/nvhe/Makefile b/arch/arm64/kvm/hyp/nvhe/Makefile
+index 423d5fd..78b5256 100644
+--- a/arch/arm64/kvm/hyp/nvhe/Makefile
++++ b/arch/arm64/kvm/hyp/nvhe/Makefile
+@@ -44,6 +44,18 @@ endif
+ $(obj)/hyp.lds: $(src)/hyp.lds.S FORCE
+ 	$(call if_changed_dep,cpp_lds_S)
+ 
++# RURIHV_EL2_BEGIN
++ifeq ($(CONFIG_RURIHV),y)
++RURIHV_NVHE_DRV := $(srctree)/drivers/rurihv
++CFLAGS_rurihv_el2_glue.nvhe.o += -DRURIHV_IN_TREE_BUNDLE -I$(RURIHV_NVHE_DRV)/.bundled
++
++$(obj)/rurihv_el2_glue.nvhe.o: $(RURIHV_NVHE_DRV)/rurihv_el2_glue.c FORCE
++	$(call if_changed_rule,cc_o_c)
++
++hyp-obj-y += rurihv_el2_glue.o
++targets += rurihv_el2_glue.nvhe.o
++endif
++# RURIHV_EL2_END
+ include $(srctree)/arch/arm64/kvm/hyp/nvhe/Makefile.nvhe
+ 
+ CFLAGS_REMOVE_trace.nvhe.o := -fpatchable-function-entry=3
+diff --git a/arch/arm64/kvm/hyp/nvhe/host.S b/arch/arm64/kvm/hyp/nvhe/host.S
+index 17d57ef..84d64c1 100644
+--- a/arch/arm64/kvm/hyp/nvhe/host.S
++++ b/arch/arm64/kvm/hyp/nvhe/host.S
+@@ -26,6 +26,18 @@ SYM_FUNC_START(__host_exit)
+ 	/* Store the host regs x0-x1 and x4-x17 */
+ 	stp	x2, x3,   [x0, #CPU_XREG_OFFSET(0)]
+ 	stp	x4, x5,   [x0, #CPU_XREG_OFFSET(4)]
++/* RURIHV_HOST_ENTRY_BEGIN */
++#ifdef CONFIG_RURIHV
++	adr_this_cpu x1, rurihv_cpu_pmu_armed, x4
++	ldr	x3, [x1]
++	cbz	x3, .Lrurihv_entry_done
++	mrs	x2, cntpct_el0
++	mrs	x3, pmccntr_el0
++	adr_this_cpu x1, rurihv_trap_t0, x4
++	stp	x2, x3, [x1]
++.Lrurihv_entry_done:
++#endif
++/* RURIHV_HOST_ENTRY_END */
+ 	stp	x6, x7,   [x0, #CPU_XREG_OFFSET(6)]
+ 	stp	x8, x9,   [x0, #CPU_XREG_OFFSET(8)]
+ 	stp	x10, x11, [x0, #CPU_XREG_OFFSET(10)]
+@@ -61,6 +73,15 @@ __skip_pauth_save:
+ 	bl	handle_trap
+ 
+ __host_enter_restore_full:
++/* RURIHV_HOST_EXIT_BEGIN */
++#ifdef CONFIG_RURIHV
++	adr_this_cpu x0, rurihv_commit_t0, x1
++	ldr	x2, [x0]
++	cbz	x2, .Lrurihv_skip_cntvoff
++	bl	rurihv_commit_hyp_exit_cntvoff
++.Lrurihv_skip_cntvoff:
++#endif
++/* RURIHV_HOST_EXIT_END */
+ 	/* Restore kernel keys. */
+ #ifdef CONFIG_ARM64_PTR_AUTH_KERNEL
+ alternative_if_not ARM64_HAS_ADDRESS_AUTH
+diff --git a/arch/arm64/kvm/hyp/nvhe/mem_protect.c b/arch/arm64/kvm/hyp/nvhe/mem_protect.c
+index 6036d79..4ab6345 100644
+--- a/arch/arm64/kvm/hyp/nvhe/mem_protect.c
++++ b/arch/arm64/kvm/hyp/nvhe/mem_protect.c
+@@ -1105,6 +1105,19 @@ void handle_host_mem_abort(struct kvm_cpu_context *host_ctxt)
+ 
+ 	esr = read_sysreg_el2(SYS_ESR);
+ 	if (!__get_fault_info(esr, &fault)) {
++/* RURIHV_S2_PERM_BEGIN */
++#ifdef CONFIG_RURIHV
++		{
++			extern bool rurihv_el2_resolve_user_fault_ipa(u64 far, u64 *out_ipa);
++			if ((esr & ESR_ELx_FSC_TYPE) == ESR_ELx_FSC_PERM &&
++			    rurihv_el2_resolve_user_fault_ipa(fault.far_el2, &addr)) {
++				if (!module_handle_host_perm_fault(&host_ctxt->regs, esr, addr))
++					host_inject_abort(host_ctxt);
++				return;
++			}
++		}
++#endif
++/* RURIHV_S2_PERM_END */
+ 		/* Setting the address to an invalid value for use in tracing. */
+ 		addr = (u64)-1;
+ 		/*
+@@ -1131,6 +1144,14 @@ void handle_host_mem_abort(struct kvm_cpu_context *host_ctxt)
+ 	switch (esr & ESR_ELx_FSC_TYPE) {
+ 	case ESR_ELx_FSC_FAULT:
+ 		ret = host_stage2_fault(addr);
++/* RURIHV_S2_SYNC_BEGIN */
++#ifdef CONFIG_RURIHV
++		if (!ret || ret == -EAGAIN) {
++			extern void rurihv_el2_on_host_s2_fault(u64 ipa);
++			rurihv_el2_on_host_s2_fault(addr);
++		}
++#endif
++/* RURIHV_S2_SYNC_END */
+ 		break;
+ 	case ESR_ELx_FSC_PERM:
+ 		ret = module_handle_host_perm_fault(&host_ctxt->regs, esr, addr);
+diff --git a/arch/arm64/kvm/hyp/nvhe/switch.c b/arch/arm64/kvm/hyp/nvhe/switch.c
+index 28a98d7..d2ae52f 100644
+--- a/arch/arm64/kvm/hyp/nvhe/switch.c
++++ b/arch/arm64/kvm/hyp/nvhe/switch.c
+@@ -416,3 +416,296 @@ asmlinkage void kvm_unexpected_el2_exception(void)
+ {
+ 	__kvm_unexpected_el2_exception();
+ }
++/* RURIHV_CNTVOFF_BEGIN */
++#ifdef CONFIG_RURIHV
++#include <nvhe/mm.h>
++
++u64 rurihv_hyp_mod_alloc_va(u64 nr_pages);
++int rurihv_hyp_mod_map_page(u64 pfn, u64 hyp_va, u32 prot_kind);
++int rurihv_hyp_mod_unmap_page(u64 pfn, u64 hyp_va);
++
++u64 rurihv_hyp_mod_alloc_va(u64 nr_pages)
++{
++	return (u64)(uintptr_t)__pkvm_alloc_module_va(nr_pages);
++}
++
++int rurihv_hyp_mod_map_page(u64 pfn, u64 hyp_va, u32 prot_kind)
++{
++	enum kvm_pgtable_prot prot;
++
++	switch (prot_kind) {
++	case 0U:
++		prot = PAGE_HYP_EXEC;
++		break;
++	case 1U:
++		prot = PAGE_HYP_RO;
++		break;
++	default:
++		prot = PAGE_HYP;
++		break;
++	}
++	return __pkvm_map_module_pages(pfn, (void *)(uintptr_t)hyp_va, 1ULL, prot, false);
++}
++
++int rurihv_hyp_mod_unmap_page(u64 pfn, u64 hyp_va)
++{
++	int ret = __pkvm_unmap_module_pages(pfn, (void *)(uintptr_t)hyp_va, 1ULL);
++
++	if (!ret)
++		ret = __pkvm_hyp_donate_host(pfn, 1ULL);
++	return ret;
++}
++
++struct rurihv_trap_stamp {
++	u64 pct;
++	u64 cyc;
++};
++
++struct rurihv_cpu_cntvoff_state {
++	u64 anchor_pct;
++	u64 anchor_cyc;
++	u64 prev_out_pct;
++	u64 prev_out_cyc;
++	u64 burst_el0_cyc;
++	u64 burst_committed;
++	u64 last_exit_vct;
++	u64 cal_pct;
++	u64 cal_cyc;
++	u64 ns_per_cyc_q20;
++};
++
++DEFINE_PER_CPU(struct rurihv_trap_stamp, rurihv_trap_t0);
++DEFINE_PER_CPU(struct rurihv_trap_stamp, rurihv_commit_t0);
++DEFINE_PER_CPU(struct rurihv_cpu_cntvoff_state, rurihv_cntvoff_cpu_st);
++DEFINE_PER_CPU(u64, rurihv_cntvoff_cpu_epoch);
++DEFINE_PER_CPU(u64, rurihv_cpu_pmu_armed);
++
++static u64 rurihv_cntvoff_epoch = 1ULL;
++static u64 rurihv_default_target_cntvoff;
++static u64 *rurihv_target_cntvoff_ptr = &rurihv_default_target_cntvoff;
++
++void rurihv_read_hyp_entry_t0(u64 *out_pct, u64 *out_cyc);
++void rurihv_arm_hyp_exit_t0(u64 pct0, u64 cyc0);
++void rurihv_reset_hyp_cntvoff_state(void);
++void rurihv_set_cpu_pmu_armed(bool armed);
++void rurihv_bind_target_cntvoff_ptr(u64 *ptr);
++asmlinkage void rurihv_commit_hyp_exit_cntvoff(void);
++
++void rurihv_bind_target_cntvoff_ptr(u64 *ptr)
++{
++	WRITE_ONCE(rurihv_target_cntvoff_ptr, ptr ? ptr : &rurihv_default_target_cntvoff);
++}
++
++void rurihv_set_cpu_pmu_armed(bool armed)
++{
++	if (armed) {
++		u64 dfr0 = read_sysreg(id_aa64dfr0_el1);
++		u64 pmuver = (dfr0 >> 8) & 0xfULL;
++
++		if (pmuver >= 1ULL && pmuver != 0xfULL) {
++			u64 cntenset = read_sysreg(pmcntenset_el0);
++			u64 pmcr = read_sysreg(pmcr_el0);
++
++			if ((cntenset & (1ULL << 31)) == 0ULL)
++				write_sysreg(1ULL << 31, pmintenclr_el1);
++			pmcr = (pmcr | (1ULL << 6) | 1ULL) & ~(1ULL << 3);
++			write_sysreg(pmcr, pmcr_el0);
++			write_sysreg(1ULL << 31, pmcntenset_el0);
++			isb();
++			*this_cpu_ptr(&rurihv_cpu_pmu_armed) = 1ULL;
++			return;
++		}
++	}
++	*this_cpu_ptr(&rurihv_cpu_pmu_armed) = 0ULL;
++}
++
++static __always_inline u64 rurihv_read_core_cycles_safe(void)
++{
++	if (likely(*this_cpu_ptr(&rurihv_cpu_pmu_armed) != 0ULL))
++		return read_sysreg(pmccntr_el0);
++	return 0ULL;
++}
++
++void rurihv_read_hyp_entry_t0(u64 *out_pct, u64 *out_cyc)
++{
++	struct rurihv_trap_stamp *p = this_cpu_ptr(&rurihv_trap_t0);
++
++	if (out_pct)
++		*out_pct = p->pct;
++	if (out_cyc)
++		*out_cyc = p->cyc;
++}
++
++void rurihv_arm_hyp_exit_t0(u64 pct0, u64 cyc0)
++{
++	struct rurihv_trap_stamp *p = this_cpu_ptr(&rurihv_commit_t0);
++
++	p->pct = pct0;
++	p->cyc = cyc0;
++}
++
++static __always_inline u64 rurihv_hyp_atomic_add64(u64 *ptr, u64 delta)
++{
++	u64 val;
++	u32 tmp;
++
++	asm volatile(
++	"1:	ldaxr	%0, [%2]\n"
++	"	add	%0, %0, %3\n"
++	"	stlxr	%w1, %0, [%2]\n"
++	"	cbnz	%w1, 1b\n"
++	: "=&r" (val), "=&r" (tmp)
++	: "r" (ptr), "r" (delta)
++	: "memory");
++	return val;
++}
++
++void rurihv_reset_hyp_cntvoff_state(void)
++{
++	(void)rurihv_hyp_atomic_add64(&rurihv_cntvoff_epoch, 1ULL);
++}
++
++#define RURIHV_EL2_BOOKEND_CYCLES 395ULL
++
++asmlinkage void rurihv_commit_hyp_exit_cntvoff(void)
++{
++	struct rurihv_trap_stamp *commit = this_cpu_ptr(&rurihv_commit_t0);
++	struct rurihv_cpu_cntvoff_state *st = this_cpu_ptr(&rurihv_cntvoff_cpu_st);
++	u64 *cpu_ep = this_cpu_ptr(&rurihv_cntvoff_cpu_epoch);
++	u64 pct_in = commit->pct;
++	u64 cyc_in = commit->cyc;
++	u64 pct_out, cyc_out, ep;
++	u64 trap_pct, trap_cyc, eff_q20, outer_bookend_ns;
++	u64 want_q128, step_add, cur_off, min_vct, max_off, max_step, new_off;
++	bool in_burst;
++
++	commit->pct = 0ULL;
++	commit->cyc = 0ULL;
++	if (unlikely(pct_in == 0ULL))
++		return;
++
++	isb();
++	pct_out = read_sysreg(cntpct_el0);
++	cyc_out = rurihv_read_core_cycles_safe();
++	if (unlikely(pct_out < pct_in))
++		return;
++
++	ep = smp_load_acquire(&rurihv_cntvoff_epoch);
++	if (unlikely(*cpu_ep != ep)) {
++		st->anchor_pct = 0ULL;
++		st->anchor_cyc = 0ULL;
++		st->prev_out_pct = 0ULL;
++		st->prev_out_cyc = 0ULL;
++		st->burst_el0_cyc = 0ULL;
++		st->burst_committed = 0ULL;
++		st->last_exit_vct = 0ULL;
++		*cpu_ep = ep;
++	}
++
++	trap_pct = pct_out - pct_in;
++	trap_cyc = (cyc_out > cyc_in && cyc_in != 0ULL) ? (cyc_out - cyc_in) : 0ULL;
++
++	if (trap_cyc >= 256ULL && trap_pct <= 1000000ULL) {
++		if (st->prev_out_pct == 0ULL || pct_in < st->prev_out_pct ||
++		    (pct_in - st->prev_out_pct) > 1000000ULL) {
++			st->cal_pct >>= 2;
++			st->cal_cyc >>= 2;
++		}
++		st->cal_pct += trap_pct;
++		st->cal_cyc += trap_cyc;
++		if (st->cal_pct >= 16384ULL) {
++			st->cal_pct >>= 1;
++			st->cal_cyc >>= 1;
++		}
++		if (st->cal_cyc > 0ULL && st->cal_pct >= 512ULL) {
++			u64 q20 = (st->cal_pct << 20) / st->cal_cyc;
++
++			if (q20 < 180000ULL)
++				q20 = 180000ULL;
++			else if (q20 > 2200000ULL)
++				q20 = 2200000ULL;
++			st->ns_per_cyc_q20 = q20;
++		}
++	}
++	eff_q20 = st->ns_per_cyc_q20 != 0ULL ? st->ns_per_cyc_q20 : 300000ULL;
++
++	in_burst = (st->anchor_pct != 0ULL &&
++		    st->prev_out_cyc != 0ULL &&
++		    cyc_in > st->prev_out_cyc &&
++		    pct_in >= st->prev_out_pct &&
++		    (cyc_in - st->prev_out_cyc) < 524288ULL &&
++		    (pct_in - st->prev_out_pct) < 131072ULL &&
++		    (pct_out - st->anchor_pct) < (1ULL << 28));
++
++	if (in_burst) {
++		u64 gap_cyc = cyc_in - st->prev_out_cyc;
++		u64 el0_cyc = (gap_cyc > RURIHV_EL2_BOOKEND_CYCLES)
++			? (gap_cyc - RURIHV_EL2_BOOKEND_CYCLES)
++			: 0ULL;
++		u64 pct_span = pct_out - st->anchor_pct;
++		u64 cyc_span = (cyc_out > st->anchor_cyc) ? (cyc_out - st->anchor_cyc) : 0ULL;
++		u64 el0_ns, total_with_bookend, burst_el2_ns;
++
++		st->burst_el0_cyc += el0_cyc;
++		if (pct_span >= 2048ULL && cyc_span >= 512ULL) {
++			u64 b_q20 = (pct_span << 20) / cyc_span;
++
++			if (b_q20 >= 180000ULL && b_q20 <= 2200000ULL)
++				eff_q20 = b_q20;
++		}
++		el0_ns = (st->burst_el0_cyc * eff_q20) >> 20;
++		outer_bookend_ns = (RURIHV_EL2_BOOKEND_CYCLES * eff_q20) >> 20;
++		total_with_bookend = pct_span + outer_bookend_ns;
++		burst_el2_ns = (total_with_bookend > el0_ns)
++			? (total_with_bookend - el0_ns)
++			: 0ULL;
++		want_q128 = (burst_el2_ns + 64ULL) & ~127ULL;
++		step_add = (want_q128 > st->burst_committed)
++			? (want_q128 - st->burst_committed)
++			: 0ULL;
++	} else {
++		u64 burst_el2_ns;
++
++		st->anchor_pct = pct_in;
++		st->anchor_cyc = cyc_in;
++		st->burst_el0_cyc = 0ULL;
++		st->burst_committed = 0ULL;
++		outer_bookend_ns = (RURIHV_EL2_BOOKEND_CYCLES * eff_q20) >> 20;
++		burst_el2_ns = trap_pct + outer_bookend_ns;
++		want_q128 = (burst_el2_ns + 64ULL) & ~127ULL;
++		step_add = want_q128;
++	}
++
++	{
++		u64 *off_ptr = READ_ONCE(rurihv_target_cntvoff_ptr);
++
++		cur_off = smp_load_acquire(off_ptr);
++		if (!in_burst) {
++			u64 entry_vct = (pct_in > cur_off) ? (pct_in - cur_off) : 0ULL;
++
++			min_vct = (entry_vct > st->last_exit_vct) ? entry_vct : st->last_exit_vct;
++		} else {
++			min_vct = st->last_exit_vct;
++		}
++
++		max_off = (pct_out > min_vct) ? (pct_out - min_vct) : 0ULL;
++		max_step = (max_off > cur_off) ? ((max_off - cur_off) & ~127ULL) : 0ULL;
++		if (step_add > max_step)
++			step_add = max_step;
++
++		st->burst_committed += step_add;
++		if (step_add != 0ULL) {
++			new_off = rurihv_hyp_atomic_add64(off_ptr, step_add);
++			write_sysreg(new_off, cntvoff_el2);
++		} else {
++			new_off = cur_off;
++			write_sysreg(new_off, cntvoff_el2);
++		}
++	}
++
++	st->last_exit_vct = (pct_out > new_off) ? (pct_out - new_off) : 0ULL;
++	st->prev_out_pct = pct_out;
++	st->prev_out_cyc = cyc_out;
++}
++#endif
++/* RURIHV_CNTVOFF_END */
+diff --git a/drivers/Kconfig b/drivers/Kconfig
+index 4915a63..b203086 100644
+--- a/drivers/Kconfig
++++ b/drivers/Kconfig
+@@ -251,4 +251,5 @@ source "drivers/hte/Kconfig"
+ 
+ source "drivers/cdx/Kconfig"
+ 
++source "drivers/rurihv/Kconfig"
+ endmenu
+diff --git a/drivers/Makefile b/drivers/Makefile
+index 8e1ffa4..d703b51 100644
+--- a/drivers/Makefile
++++ b/drivers/Makefile
+@@ -197,3 +197,4 @@ obj-$(CONFIG_DPLL)		+= dpll/
+ 
+ obj-$(CONFIG_DIBS)		+= dibs/
+ obj-$(CONFIG_S390)		+= s390/
++obj-$(CONFIG_RURIHV) += rurihv/
+diff --git a/drivers/rurihv/.bundled/uapi/abi.h b/drivers/rurihv/.bundled/uapi/abi.h
+new file mode 100644
+index 0000000..cebd56a
+--- /dev/null
++++ b/drivers/rurihv/.bundled/uapi/abi.h
+@@ -0,0 +1,168 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef RURIHV_UAPI_ABI_H
++#define RURIHV_UAPI_ABI_H
++
++#ifdef __KERNEL__
++#include <linux/types.h>
++#include <linux/ioctl.h>
++#elif (defined(__linux__) || defined(__ANDROID__)) && defined(__STDC_HOSTED__) && (__STDC_HOSTED__ == 1)
++#include <linux/types.h>
++#include <sys/ioctl.h>
++#else
++#include <stdint.h>
++typedef uint8_t            __u8;
++typedef int8_t             __s8;
++typedef uint16_t           __u16;
++typedef int16_t            __s16;
++typedef uint32_t           __u32;
++typedef int32_t            __s32;
++typedef unsigned long long __u64;
++typedef long long          __s64;
++#endif
++
++#define RURIHV_DEV_NAME          "rurihv"
++#define RURIHV_DEV_PATH          "/dev/rurihv"
++#define RURIHV_DEFAULT_SLOTS     256U
++#define RURIHV_CORE_ABI_VERSION  2U
++
++/* Built-in GKI prctl supercall multiplexer ('RURI') — SELinux Enforcing compatible without device nodes */
++#define RURIHV_PRCTL_OPTION      0x52555249UL
++
++enum rurihv_prctl_subcmd {
++    RURIHV_PR_INIT_KEY     = 1,  /* arg3 = const __u8 *key32 */
++    RURIHV_PR_CORE_INFO    = 2,  /* arg3 = struct rurihv_core_info *out_info */
++    RURIHV_PR_DRAIN_EVENTS = 3,  /* arg3 = struct rurihv_event *buf, arg4 = max_items, arg5 = __u64 *out_dropped */
++    RURIHV_PR_WAIT_EVENT   = 4,  /* arg3 = timeout_ms, returns pending count */
++    RURIHV_PR_RESOLVE_MOD  = 5,  /* arg3 = struct rurihv_mod_query *query */
++    RURIHV_PR_EL2_INSMOD   = 6,  /* arg3 = struct rurihv_el2_insmod_req *req */
++    RURIHV_PR_EL2_RMMOD    = 7,  /* arg3 = __u32 mod_id */
++    RURIHV_PR_EL2_LSMOD    = 8,  /* arg3 = struct rurihv_el2_mod_info *buf, arg4 = max_items */
++    RURIHV_PR_EL2_MOD_CALL = 9,  /* arg3 = struct rurihv_el2_mod_call *call */
++    RURIHV_PR_SET_SCOPE    = 10, /* arg3 = const __u32 *uids, arg4 = count (0 = clear/unrestricted) */
++};
++
++#define RURIHV_MAX_EL2_MODS      16U
++#define RURIHV_MAX_EL2_MOD_PAGES 256U
++#define RURIHV_MAX_SCOPE_UIDS    64U
++
++/* NS-EL2 Framework Core telemetry snapshot (64 bytes) */
++struct rurihv_core_info {
++    __u32 abi_version;
++    __u32 active_modules;
++    __u32 donated_pages;
++    __u32 s2_pool_used;
++    __u32 s2_pool_total;
++    __u32 watch_active;
++    __u32 watch_cold_uid;
++    __u32 scope_uid_count;
++    __u64 watch_pgd_pa;
++    __u64 dropped_events;
++    __u64 reserved[2];
++};
++
++/* In-kernel VMA module base lookup request (144 bytes) */
++struct rurihv_mod_query {
++    __u32 tgid;
++    __u32 reserved;
++    char  module_name[128];
++    __u64 base_gva;
++};
++
++/* Pure NS-EL2 dynamic `.ko` / `.o` load request (160 bytes) */
++struct rurihv_el2_insmod_req {
++    __u64 image_user_ptr;
++    __u64 image_size;
++    char  mod_name[64];
++    __u32 out_mod_id;
++    __s32 out_init_rc;
++    __u64 out_hyp_va;
++    __u32 out_nr_pages;
++    __u32 flags;
++    char  out_err_msg[56];
++};
++
++#define RURIHV_MOD_HOOK_TRAP    (1U << 0)
++#define RURIHV_MOD_HOOK_S2_PERM (1U << 1)
++#define RURIHV_MOD_HOOK_CTX_SW  (1U << 2)
++#define RURIHV_MOD_HOOK_CALL    (1U << 3)
++
++/* Loaded NS-EL2 module descriptor (96 bytes) */
++struct rurihv_el2_mod_info {
++    __u32 mod_id;
++    __u32 nr_pages;
++    __u64 hyp_va;
++    __u64 init_hyp_va;
++    __u32 hook_flags;
++    __u32 exec_pages;
++    char  mod_name[64];
++};
++
++#define RURIHV_AUX_NONE  0U
++#define RURIHV_AUX_IN    (1U << 0)
++#define RURIHV_AUX_OUT   (1U << 1)
++#define RURIHV_AUX_INOUT (RURIHV_AUX_IN | RURIHV_AUX_OUT)
++
++/* Generic user/WebUI -> loaded NS-EL2 module RPC envelope (80 bytes) */
++struct rurihv_el2_mod_call {
++    __u32 mod_id;
++    __u32 cmd;
++    __u64 args[4];
++    __u64 result[2];
++    __s64 status;
++    __u64 aux_user_ptr;
++    __u32 aux_len;
++    __u32 aux_flags;
++};
++
++/* Shared lock-free SPSC ring buffer header (64 bytes) */
++struct rurihv_ring_hdr {
++    __u64 write_idx;
++    __u64 read_idx;
++    __u32 slot_mask;
++    __u32 slot_size;
++    __u64 dropped_events;
++    __u8  pad[32];
++};
++
++#define RURIHV_EVENT_AUX_MAX 200U
++
++/* Fixed 512-byte telemetry/event frame emitted by NS-EL2 modules into shared ring buffer */
++struct rurihv_event {
++    __u64 timestamp;
++    __u64 thread_id;
++    __u32 tag;
++    __u32 esr_ec;
++    __u64 pc;
++    __u64 fault_addr;
++    __u64 sp_el0;
++    __u64 pstate;
++    __u64 regs[31];
++    __u32 aux_len;
++    __u32 flags;
++    __u8  aux_data[RURIHV_EVENT_AUX_MAX];
++};
++
++/* Optional /dev/rurihv ioctl supercall envelope for out-of-tree LKM deployments (40 bytes) */
++struct rurihv_ioctl_supercall {
++    __u64 subcmd;
++    __u64 arg3;
++    __u64 arg4;
++    __u64 arg5;
++    __s64 result;
++};
++
++#define RURIHV_IOC_MAGIC     'R'
++#define RURIHV_IOC_SUPERCALL _IOWR(RURIHV_IOC_MAGIC, 0x01, struct rurihv_ioctl_supercall)
++
++#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
++_Static_assert(sizeof(struct rurihv_core_info) == 64, "rurihv_core_info size mismatch");
++_Static_assert(sizeof(struct rurihv_mod_query) == 144, "rurihv_mod_query size mismatch");
++_Static_assert(sizeof(struct rurihv_el2_insmod_req) == 160, "rurihv_el2_insmod_req size mismatch");
++_Static_assert(sizeof(struct rurihv_el2_mod_info) == 96, "rurihv_el2_mod_info size mismatch");
++_Static_assert(sizeof(struct rurihv_el2_mod_call) == 80, "rurihv_el2_mod_call size mismatch");
++_Static_assert(sizeof(struct rurihv_ring_hdr) == 64, "rurihv_ring_hdr size mismatch");
++_Static_assert(sizeof(struct rurihv_event) == 512, "rurihv_event size mismatch");
++_Static_assert(sizeof(struct rurihv_ioctl_supercall) == 40, "rurihv_ioctl_supercall size mismatch");
++#endif
++
++#endif /* RURIHV_UAPI_ABI_H */
+diff --git a/drivers/rurihv/.bundled/uapi/el2_module.h b/drivers/rurihv/.bundled/uapi/el2_module.h
+new file mode 100644
+index 0000000..129388e
+--- /dev/null
++++ b/drivers/rurihv/.bundled/uapi/el2_module.h
+@@ -0,0 +1,139 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef RURIHV_UAPI_EL2_MODULE_H
++#define RURIHV_UAPI_EL2_MODULE_H
++
++#include "abi.h"
++#if !defined(__KERNEL__) && !defined(__cplusplus)
++#include <stdbool.h>
++#endif
++
++struct pkvm_module_ops;
++#ifdef __KERNEL__
++#include <asm/ptrace.h>
++#else
++struct user_pt_regs {
++    __u64 regs[31];
++    __u64 sp;
++    __u64 pc;
++    __u64 pstate;
++};
++#endif
++
++/*
++ * Platform & shared-ring environment snapshot exported by RuriHV EL2 Core to modules.
++ */
++struct rurihv_el2_core_env {
++    __u64 init_task_kva;
++    __u64 kimage_start_kva;
++    __u64 kimage_end_kva;
++    __u64 vmid0_pgd_pa;
++    __u32 s2_ia_bits;
++    __u32 s2_start_level;
++    __u32 s2_xom_supported;
++    __u32 ring_slots;
++    __u8 *ring_hyp_base;
++    __u8  session_key[32];
++};
++
++/*
++ * Synchronous EL2 exception hook (`EC = 0x18, 0x30..0x3C`, etc.).
++ * `regs->{pc, pstate, sp}` are pre-synchronized from `ELR_EL2`, `SPSR_EL2`, `SP_EL0`.
++ * Return `true` when consumed (Core writes `regs` back to HW and `eret`s), or `false` to chain.
++ */
++typedef bool (*rurihv_el2_trap_hook_t)(struct user_pt_regs *regs,
++                                        __u64 esr_el2,
++                                        __u64 far_el2);
++
++/*
++ * Host Stage-2 permission fault hook (`EC = 0x20 / 0x24`, `(esr & 0x3C) == 0xC`).
++ * Return `0` when consumed, or `-1` to pass to next module / pKVM host_mmu.
++ */
++typedef int  (*rurihv_el2_s2_perm_hook_t)(struct user_pt_regs *regs,
++                                           __u64 esr_el2,
++                                           __u64 fault_ipa);
++typedef bool (*rurihv_el2_resolve_ipa_hook_t)(__u64 far_el2, __u64 *out_ipa);
++typedef void (*rurihv_el2_host_s2_sync_hook_t)(__u64 fault_ipa);
++
++/*
++ * Targeted context-switch & cross-CPU IPI synchronization hooks.
++ */
++typedef void (*rurihv_el2_ctx_switch_hook_t)(__u32 cpu,
++                                              __u64 next_pgd_pa,
++                                              __u64 next_tid,
++                                              __u32 next_uid,
++                                              __u32 next_tgid,
++                                              __u64 *out_bound_pgd);
++typedef void (*rurihv_el2_cpu_sync_hook_t)(__u32 cpu,
++                                            __u64 cur_tid,
++                                            bool enable,
++                                            __u32 target_hint);
++
++/*
++ * Custom RPC command callback invoked in NS-EL2 via `RURIHV_PR_EL2_MOD_CALL`.
++ * `aux_buf` points to the 4096-byte shared page in NS-EL2 (`aux_len` requested bytes).
++ * 3-argument callbacks `(__u32 cmd, const __u64 args[4], __u64 out_result[2])` remain
++ * 100% AAPCS64-compatible!
++ */
++typedef __s64 (*rurihv_el2_call_hook_t)(__u32 cmd,
++                                         const __u64 args[4],
++                                         __u64 out_result[2],
++                                         __u8 *aux_buf,
++                                         __u32 aux_len);
++
++/*
++ * RuriHV NS-EL2 Hypervisor Framework Runtime API passed as `x1` to `el2_mod_init(ops, api)`.
++ */
++struct rurihv_el2_mod_api {
++    __u32 abi_version;
++    __u32 mod_id;
++    const struct pkvm_module_ops *pkvm_ops;
++
++    /* Hook Bus Registration */
++    int   (*register_trap_hook)(__u32 mod_id, rurihv_el2_trap_hook_t fn);
++    void  (*unregister_trap_hook)(__u32 mod_id);
++    int   (*register_s2_perm_hook)(__u32 mod_id,
++                                   rurihv_el2_s2_perm_hook_t perm_fn,
++                                   rurihv_el2_resolve_ipa_hook_t resolve_ipa_fn,
++                                   rurihv_el2_host_s2_sync_hook_t host_sync_fn);
++    void  (*unregister_s2_perm_hook)(__u32 mod_id);
++    int   (*register_ctx_switch_hook)(__u32 mod_id,
++                                      rurihv_el2_ctx_switch_hook_t ctx_fn,
++                                      rurihv_el2_cpu_sync_hook_t sync_fn);
++    void  (*unregister_ctx_switch_hook)(__u32 mod_id);
++    int   (*register_call_hook)(__u32 mod_id, rurihv_el2_call_hook_t fn);
++    void  (*unregister_call_hook)(__u32 mod_id);
++
++    /* Platform Environment, Memory Translation & Stage-2 Page Pool */
++    void  (*get_core_env)(struct rurihv_el2_core_env *out_env);
++    bool  (*kva_to_pa)(__u64 kva, __u64 *out_pa);
++    bool  (*read_phys)(__u64 pa, void *dst, __u64 len);
++    bool  (*write_phys)(__u64 pa, const void *src, __u64 len);
++    bool  (*read_kva)(__u64 kva, void *dst, __u64 len);
++    void *(*pa_to_hyp_va)(__u64 pa);
++    bool  (*alloc_s2_pages)(__u32 count, __u64 **out_hyp_va, __u64 *out_pa);
++    void  (*reset_s2_pool)(void);
++
++    /* Exception Reflection, Task-Switch Watch Control & Scope Check */
++    void  (*reflect_sync_to_el1)(struct user_pt_regs *regs, __u64 esr_el2);
++    void  (*update_context_watch)(__u64 target_pgd_pa, __u32 cold_uid, bool active);
++    void  (*request_cpu_sync_ipi)(bool enable);
++    bool  (*is_uid_in_scope)(__u32 uid);
++
++    /* CPU, Thread Parking & Cache Primitives */
++    __u32 (*smp_processor_id)(void);
++    __u64 (*current_el0_thread_id)(void);
++    void  (*notify_parked_thread)(__u64 tid);
++    void  (*wake_parked_cores)(void);
++    void  (*flush_icache_all_is)(void);
++
++    /* Cycle-Exact PMUv3 + `CNTVOFF_EL2` Timing Compensation Service */
++    void  (*bind_target_cntvoff_ptr)(__u64 *cntvoff_ptr);
++    void  (*set_cpu_pmu_armed)(bool armed);
++    void  (*get_trap_entry_stamp)(__u64 *out_pct, __u64 *out_cyc);
++    void  (*commit_trap_exit_stamp)(__u64 pct0, __u64 cyc0);
++    void  (*reset_cntvoff_tracker)(void);
++};
++
++#define RURIHV_EL2_MOD_ABI_VERSION 2U
++
++#endif /* RURIHV_UAPI_EL2_MODULE_H */
+diff --git a/drivers/rurihv/Kbuild b/drivers/rurihv/Kbuild
+new file mode 100644
+index 0000000..3333457
+--- /dev/null
++++ b/drivers/rurihv/Kbuild
+@@ -0,0 +1,42 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++RURIHV_DRV_DIR := $(realpath $(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
++
++ifneq ($(wildcard $(srctree)/$(src)/.bundled/uapi/abi.h),)
++RURIHV_INC_ROOT := $(srctree)/$(src)/.bundled
++ccflags-y += -DRURIHV_IN_TREE_BUNDLE -I$(RURIHV_INC_ROOT)
++else ifneq ($(wildcard $(src)/.bundled/uapi/abi.h),)
++RURIHV_INC_ROOT := $(src)/.bundled
++ccflags-y += -DRURIHV_IN_TREE_BUNDLE -I$(RURIHV_INC_ROOT)
++else
++RURIHV_INC_ROOT := $(realpath $(RURIHV_DRV_DIR)/..)
++ccflags-y += -I$(RURIHV_INC_ROOT)
++endif
++
++ifdef KBUILD_EXTMOD
++RURIHV_BUILD_MODE := m
++else
++RURIHV_BUILD_MODE := $(CONFIG_RURIHV)
++endif
++
++ifeq ($(RURIHV_BUILD_MODE),y)
++# Built-in GKI 2.0 mode: verify setup.sh / standalone patch hooks at compile time.
++ifneq ($(shell grep -q -F "rurihv_handle_prctl" $(srctree)/kernel/sys.c 2>/dev/null; echo $$?),0)
++$(error RuriHV prctl hook missing in kernel/sys.c! Apply patches/android17-6.18-gki-hooks.patch or run kernel/setup.sh)
++endif
++ifneq ($(shell grep -q -F "RURIHV_EL2_BEGIN" $(srctree)/arch/arm64/kvm/hyp/nvhe/Makefile 2>/dev/null; echo $$?),0)
++$(error RuriHV EL2 rule missing in arch/arm64/kvm/hyp/nvhe/Makefile! Apply patches/android17-6.18-gki-hooks.patch or run kernel/setup.sh)
++endif
++
++obj-y += rurihv_drv.o
++endif
++
++ifeq ($(RURIHV_BUILD_MODE),m)
++# Loadable pKVM module mode (`rurihv.ko` via Android DDK)
++obj-m += rurihv.o
++rurihv-y := rurihv_drv.o hyp/kvm_nvhe.o
++clean-files := hyp/hyp.lds hyp/hyp-reloc.S
++
++$(obj)/hyp/kvm_nvhe.o: FORCE
++	$(Q)$(MAKE) $(build)=$(obj)/hyp $(obj)/hyp/kvm_nvhe.o
++endif
+diff --git a/drivers/rurihv/Kconfig b/drivers/rurihv/Kconfig
+new file mode 100644
+index 0000000..812b0d4
+--- /dev/null
++++ b/drivers/rurihv/Kconfig
+@@ -0,0 +1,34 @@
++# SPDX-License-Identifier: GPL-2.0-only
++menu "RuriHV ARMv9 NS-EL2 Hypervisor Framework"
++
++config RURIHV
++	tristate "RuriHV ARMv9 NS-EL2 modular hypervisor framework"
++	depends on ARM64 && KVM
++	default y
++	help
++	  Enable the RuriHV ARMv9 Non-Secure EL2 modular hypervisor extension
++	  framework on pKVM kernels, providing dynamic ELF64 ET_REL EL2 module
++	  loading, trap/Stage-2/context-switch hook dispatch, and SELinux-compatible
++	  prctl supercall transport.
++	  Select Y for built-in GKI integration, or M to build an out-of-tree DDK
++	  loadable kernel module (rurihv.ko).
++
++config RURIHV_XOM_S2
++	bool "Enable Stage-2 XOM fault translation (ARMv8.6+/v9 FEAT_ATS1A)"
++	depends on RURIHV
++	default y
++	help
++	  Allow loaded NS-EL2 modules to resolve Stage-2 permission faults on
++	  Android execute-only (--execute-only) user segments via FEAT_ATS1A.
++
++config RURIHV_MISCDEV
++	bool "Expose /dev/rurihv misc character device"
++	depends on RURIHV
++	default y if RURIHV=m
++	default n
++	help
++	  Register /dev/rurihv for legacy ioctl/mmap access. Leave N for
++	  built-in GKI deployments, where user-space communicates exclusively
++	  through prctl(RURIHV_PRCTL_OPTION, ...) under SELinux Enforcing.
++
++endmenu
+diff --git a/drivers/rurihv/LICENSE b/drivers/rurihv/LICENSE
+new file mode 100644
+index 0000000..ecbc059
+--- /dev/null
++++ b/drivers/rurihv/LICENSE
+@@ -0,0 +1,339 @@
++                    GNU GENERAL PUBLIC LICENSE
++                       Version 2, June 1991
++
++ Copyright (C) 1989, 1991 Free Software Foundation, Inc.,
++ 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ Everyone is permitted to copy and distribute verbatim copies
++ of this license document, but changing it is not allowed.
++
++                            Preamble
++
++  The licenses for most software are designed to take away your
++freedom to share and change it.  By contrast, the GNU General Public
++License is intended to guarantee your freedom to share and change free
++software--to make sure the software is free for all its users.  This
++General Public License applies to most of the Free Software
++Foundation's software and to any other program whose authors commit to
++using it.  (Some other Free Software Foundation software is covered by
++the GNU Lesser General Public License instead.)  You can apply it to
++your programs, too.
++
++  When we speak of free software, we are referring to freedom, not
++price.  Our General Public Licenses are designed to make sure that you
++have the freedom to distribute copies of free software (and charge for
++this service if you wish), that you receive source code or can get it
++if you want it, that you can change the software or use pieces of it
++in new free programs; and that you know you can do these things.
++
++  To protect your rights, we need to make restrictions that forbid
++anyone to deny you these rights or to ask you to surrender the rights.
++These restrictions translate to certain responsibilities for you if you
++distribute copies of the software, or if you modify it.
++
++  For example, if you distribute copies of such a program, whether
++gratis or for a fee, you must give the recipients all the rights that
++you have.  You must make sure that they, too, receive or can get the
++source code.  And you must show them these terms so they know their
++rights.
++
++  We protect your rights with two steps: (1) copyright the software, and
++(2) offer you this license which gives you legal permission to copy,
++distribute and/or modify the software.
++
++  Also, for each author's protection and ours, we want to make certain
++that everyone understands that there is no warranty for this free
++software.  If the software is modified by someone else and passed on, we
++want its recipients to know that what they have is not the original, so
++that any problems introduced by others will not reflect on the original
++authors' reputations.
++
++  Finally, any free program is threatened constantly by software
++patents.  We wish to avoid the danger that redistributors of a free
++program will individually obtain patent licenses, in effect making the
++program proprietary.  To prevent this, we have made it clear that any
++patent must be licensed for everyone's free use or not licensed at all.
++
++  The precise terms and conditions for copying, distribution and
++modification follow.
++
++                    GNU GENERAL PUBLIC LICENSE
++   TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION
++
++  0. This License applies to any program or other work which contains
++a notice placed by the copyright holder saying it may be distributed
++under the terms of this General Public License.  The "Program", below,
++refers to any such program or work, and a "work based on the Program"
++means either the Program or any derivative work under copyright law:
++that is to say, a work containing the Program or a portion of it,
++either verbatim or with modifications and/or translated into another
++language.  (Hereinafter, translation is included without limitation in
++the term "modification".)  Each licensee is addressed as "you".
++
++Activities other than copying, distribution and modification are not
++covered by this License; they are outside its scope.  The act of
++running the Program is not restricted, and the output from the Program
++is covered only if its contents constitute a work based on the
++Program (independent of having been made by running the Program).
++Whether that is true depends on what the Program does.
++
++  1. You may copy and distribute verbatim copies of the Program's
++source code as you receive it, in any medium, provided that you
++conspicuously and appropriately publish on each copy an appropriate
++copyright notice and disclaimer of warranty; keep intact all the
++notices that refer to this License and to the absence of any warranty;
++and give any other recipients of the Program a copy of this License
++along with the Program.
++
++You may charge a fee for the physical act of transferring a copy, and
++you may at your option offer warranty protection in exchange for a fee.
++
++  2. You may modify your copy or copies of the Program or any portion
++of it, thus forming a work based on the Program, and copy and
++distribute such modifications or work under the terms of Section 1
++above, provided that you also meet all of these conditions:
++
++    a) You must cause the modified files to carry prominent notices
++    stating that you changed the files and the date of any change.
++
++    b) You must cause any work that you distribute or publish, that in
++    whole or in part contains or is derived from the Program or any
++    part thereof, to be licensed as a whole at no charge to all third
++    parties under the terms of this License.
++
++    c) If the modified program normally reads commands interactively
++    when run, you must cause it, when started running for such
++    interactive use in the most ordinary way, to print or display an
++    announcement including an appropriate copyright notice and a
++    notice that there is no warranty (or else, saying that you provide
++    a warranty) and that users may redistribute the program under
++    these conditions, and telling the user how to view a copy of this
++    License.  (Exception: if the Program itself is interactive but
++    does not normally print such an announcement, your work based on
++    the Program is not required to print an announcement.)
++
++These requirements apply to the modified work as a whole.  If
++identifiable sections of that work are not derived from the Program,
++and can be reasonably considered independent and separate works in
++themselves, then this License, and its terms, do not apply to those
++sections when you distribute them as separate works.  But when you
++distribute the same sections as part of a whole which is a work based
++on the Program, the distribution of the whole must be on the terms of
++this License, whose permissions for other licensees extend to the
++entire whole, and thus to each and every part regardless of who wrote it.
++
++Thus, it is not the intent of this section to claim rights or contest
++your rights to work written entirely by you; rather, the intent is to
++exercise the right to control the distribution of derivative or
++collective works based on the Program.
++
++In addition, mere aggregation of another work not based on the Program
++with the Program (or with a work based on the Program) on a volume of
++a storage or distribution medium does not bring the other work under
++the scope of this License.
++
++  3. You may copy and distribute the Program (or a work based on it,
++under Section 2) in object code or executable form under the terms of
++Sections 1 and 2 above provided that you also do one of the following:
++
++    a) Accompany it with the complete corresponding machine-readable
++    source code, which must be distributed under the terms of Sections
++    1 and 2 above on a medium customarily used for software interchange; or,
++
++    b) Accompany it with a written offer, valid for at least three
++    years, to give any third party, for a charge no more than your
++    cost of physically performing source distribution, a complete
++    machine-readable copy of the corresponding source code, to be
++    distributed under the terms of Sections 1 and 2 above on a medium
++    customarily used for software interchange; or,
++
++    c) Accompany it with the information you received as to the offer
++    to distribute corresponding source code.  (This alternative is
++    allowed only for noncommercial distribution and only if you
++    received the program in object code or executable form with such
++    an offer, in accord with Subsection b above.)
++
++The source code for a work means the preferred form of the work for
++making modifications to it.  For an executable work, complete source
++code means all the source code for all modules it contains, plus any
++associated interface definition files, plus the scripts used to
++control compilation and installation of the executable.  However, as a
++special exception, the source code distributed need not include
++anything that is normally distributed (in either source or binary
++form) with the major components (compiler, kernel, and so on) of the
++operating system on which the executable runs, unless that component
++itself accompanies the executable.
++
++If distribution of executable or object code is made by offering
++access to copy from a designated place, then offering equivalent
++access to copy the source code from the same place counts as
++distribution of the source code, even though third parties are not
++compelled to copy the source along with the object code.
++
++  4. You may not copy, modify, sublicense, or distribute the Program
++except as expressly provided under this License.  Any attempt
++otherwise to copy, modify, sublicense or distribute the Program is
++void, and will automatically terminate your rights under this License.
++However, parties who have received copies, or rights, from you under
++this License will not have their licenses terminated so long as such
++parties remain in full compliance.
++
++  5. You are not required to accept this License, since you have not
++signed it.  However, nothing else grants you permission to modify or
++distribute the Program or its derivative works.  These actions are
++prohibited by law if you do not accept this License.  Therefore, by
++modifying or distributing the Program (or any work based on the
++Program), you indicate your acceptance of this License to do so, and
++all its terms and conditions for copying, distributing or modifying
++the Program or works based on it.
++
++  6. Each time you redistribute the Program (or any work based on the
++Program), the recipient automatically receives a license from the
++original licensor to copy, distribute or modify the Program subject to
++these terms and conditions.  You may not impose any further
++restrictions on the recipients' exercise of the rights granted herein.
++You are not responsible for enforcing compliance by third parties to
++this License.
++
++  7. If, as a consequence of a court judgment or allegation of patent
++infringement or for any other reason (not limited to patent issues),
++conditions are imposed on you (whether by court order, agreement or
++otherwise) that contradict the conditions of this License, they do not
++excuse you from the conditions of this License.  If you cannot
++distribute so as to satisfy simultaneously your obligations under this
++License and any other pertinent obligations, then as a consequence you
++may not distribute the Program at all.  For example, if a patent
++license would not permit royalty-free redistribution of the Program by
++all those who receive copies directly or indirectly through you, then
++the only way you could satisfy both it and this License would be to
++refrain entirely from distribution of the Program.
++
++If any portion of this section is held invalid or unenforceable under
++any particular circumstance, the balance of the section is intended to
++apply and the section as a whole is intended to apply in other
++circumstances.
++
++It is not the purpose of this section to induce you to infringe any
++patents or other property right claims or to contest validity of any
++such claims; this section has the sole purpose of protecting the
++integrity of the free software distribution system, which is
++implemented by public license practices.  Many people have made
++generous contributions to the wide range of software distributed
++through that system in reliance on consistent application of that
++system; it is up to the author/donor to decide if he or she is willing
++to distribute software through any other system and a licensee cannot
++impose that choice.
++
++This section is intended to make thoroughly clear what is believed to
++be a consequence of the rest of this License.
++
++  8. If the distribution and/or use of the Program is restricted in
++certain countries either by patents or by copyrighted interfaces, the
++original copyright holder who places the Program under this License
++may add an explicit geographical distribution limitation excluding
++those countries, so that distribution is permitted only in or among
++countries not thus excluded.  In such case, this License incorporates
++the limitation as if written in the body of this License.
++
++  9. The Free Software Foundation may publish revised and/or new versions
++of the General Public License from time to time.  Such new versions will
++be similar in spirit to the present version, but may differ in detail to
++address new problems or concerns.
++
++Each version is given a distinguishing version number.  If the Program
++specifies a version number of this License which applies to it and "any
++later version", you have the option of following the terms and conditions
++either of that version or of any later version published by the Free
++Software Foundation.  If the Program does not specify a version number of
++this License, you may choose any version ever published by the Free Software
++Foundation.
++
++  10. If you wish to incorporate parts of the Program into other free
++programs whose distribution conditions are different, write to the author
++to ask for permission.  For software which is copyrighted by the Free
++Software Foundation, write to the Free Software Foundation; we sometimes
++make exceptions for this.  Our decision will be guided by the two goals
++of preserving the free status of all derivatives of our free software and
++of promoting the sharing and reuse of software generally.
++
++                            NO WARRANTY
++
++  11. BECAUSE THE PROGRAM IS LICENSED FREE OF CHARGE, THERE IS NO WARRANTY
++FOR THE PROGRAM, TO THE EXTENT PERMITTED BY APPLICABLE LAW.  EXCEPT WHEN
++OTHERWISE STATED IN WRITING THE COPYRIGHT HOLDERS AND/OR OTHER PARTIES
++PROVIDE THE PROGRAM "AS IS" WITHOUT WARRANTY OF ANY KIND, EITHER EXPRESSED
++OR IMPLIED, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
++MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE.  THE ENTIRE RISK AS
++TO THE QUALITY AND PERFORMANCE OF THE PROGRAM IS WITH YOU.  SHOULD THE
++PROGRAM PROVE DEFECTIVE, YOU ASSUME THE COST OF ALL NECESSARY SERVICING,
++REPAIR OR CORRECTION.
++
++  12. IN NO EVENT UNLESS REQUIRED BY APPLICABLE LAW OR AGREED TO IN WRITING
++WILL ANY COPYRIGHT HOLDER, OR ANY OTHER PARTY WHO MAY MODIFY AND/OR
++REDISTRIBUTE THE PROGRAM AS PERMITTED ABOVE, BE LIABLE TO YOU FOR DAMAGES,
++INCLUDING ANY GENERAL, SPECIAL, INCIDENTAL OR CONSEQUENTIAL DAMAGES ARISING
++OUT OF THE USE OR INABILITY TO USE THE PROGRAM (INCLUDING BUT NOT LIMITED
++TO LOSS OF DATA OR DATA BEING RENDERED INACCURATE OR LOSSES SUSTAINED BY
++YOU OR THIRD PARTIES OR A FAILURE OF THE PROGRAM TO OPERATE WITH ANY OTHER
++PROGRAMS), EVEN IF SUCH HOLDER OR OTHER PARTY HAS BEEN ADVISED OF THE
++POSSIBILITY OF SUCH DAMAGES.
++
++                     END OF TERMS AND CONDITIONS
++
++            How to Apply These Terms to Your New Programs
++
++  If you develop a new program, and you want it to be of the greatest
++possible use to the public, the best way to achieve this is to make it
++free software which everyone can redistribute and change under these terms.
++
++  To do so, attach the following notices to the program.  It is safest
++to attach them to the start of each source file to most effectively
++convey the exclusion of warranty; and each file should have at least
++the "copyright" line and a pointer to where the full notice is found.
++
++    <one line to give the program's name and a brief idea of what it does.>
++    Copyright (C) <year>  <name of author>
++
++    This program is free software; you can redistribute it and/or modify
++    it under the terms of the GNU General Public License as published by
++    the Free Software Foundation; either version 2 of the License, or
++    (at your option) any later version.
++
++    This program is distributed in the hope that it will be useful,
++    but WITHOUT ANY WARRANTY; without even the implied warranty of
++    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++    GNU General Public License for more details.
++
++    You should have received a copy of the GNU General Public License along
++    with this program; if not, write to the Free Software Foundation, Inc.,
++    51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
++
++Also add information on how to contact you by electronic and paper mail.
++
++If the program is interactive, make it output a short notice like this
++when it starts in an interactive mode:
++
++    Gnomovision version 69, Copyright (C) year name of author
++    Gnomovision comes with ABSOLUTELY NO WARRANTY; for details type `show w'.
++    This is free software, and you are welcome to redistribute it
++    under certain conditions; type `show c' for details.
++
++The hypothetical commands `show w' and `show c' should show the appropriate
++parts of the General Public License.  Of course, the commands you use may
++be called something other than `show w' and `show c'; they could even be
++mouse-clicks or menu items--whatever suits your program.
++
++You should also get your employer (if you work as a programmer) or your
++school, if any, to sign a "copyright disclaimer" for the program, if
++necessary.  Here is a sample; alter the names:
++
++  Yoyodyne, Inc., hereby disclaims all copyright interest in the program
++  `Gnomovision' (which makes passes at compilers) written by James Hacker.
++
++  <signature of Ty Coon>, 1 April 1989
++  Ty Coon, President of Vice
++
++This General Public License does not permit incorporating your program into
++proprietary programs.  If your program is a subroutine library, you may
++consider it more useful to permit linking proprietary applications with the
++library.  If this is what you want to do, use the GNU Lesser General
++Public License instead of this License.
+\ No newline at end of file
+diff --git a/drivers/rurihv/pkvm_offsets.h b/drivers/rurihv/pkvm_offsets.h
+new file mode 100644
+index 0000000..83b9ea2
+--- /dev/null
++++ b/drivers/rurihv/pkvm_offsets.h
+@@ -0,0 +1,63 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Auto-generated by RuriHV tools/btf-inspect from Linux 6.18 GKI ARM64 Image */
++#ifndef RURIHV_KERNEL_PKVM_OFFSETS_H
++#define RURIHV_KERNEL_PKVM_OFFSETS_H
++
++#define RURIHV_KIMAGE_BASE                      0xffffffc080000000ULL
++#define RURIHV_KIMAGE_SIZE                      0x029c0000UL
++
++/* BTF-verified pkvm_module_ops member byte offsets (Linux 6.18 GKI) */
++#define RURIHV_OPS_OFF_CREATE_PRIVATE_MAPPING     0U
++#define RURIHV_OPS_OFF_FIXMAP_MAP                56U
++#define RURIHV_OPS_OFF_FIXMAP_UNMAP              64U
++#define RURIHV_OPS_OFF_FLUSH_DCACHE_TO_POC      104U
++#define RURIHV_OPS_OFF_UPDATE_HCR_EL2           112U
++#define RURIHV_OPS_OFF_UPDATE_HFGWTR_EL2        120U
++#define RURIHV_OPS_OFF_REG_HOST_PERM_FAULT      128U
++#define RURIHV_OPS_OFF_HOST_S2_MOD_PROT         136U
++#define RURIHV_OPS_OFF_HOST_S2_GET_LEAF         144U
++#define RURIHV_OPS_OFF_REG_HOST_SMC             152U
++#define RURIHV_OPS_OFF_REG_DEFAULT_TRAP         168U
++#define RURIHV_OPS_OFF_REG_PSCI_NOTIFIER        184U
++#define RURIHV_OPS_OFF_HOST_SHARE_HYP           232U
++#define RURIHV_OPS_OFF_HOST_UNSHARE_HYP         240U
++#define RURIHV_OPS_OFF_PIN_SHARED_MEM           248U
++#define RURIHV_OPS_OFF_UNPIN_SHARED_MEM         256U
++#define RURIHV_OPS_OFF_MEMCPY                   264U
++#define RURIHV_OPS_OFF_MEMSET                   272U
++#define RURIHV_OPS_OFF_HYP_PRINTK               296U
++#define RURIHV_OPS_OFF_HYP_SMP_PROCESSOR_ID     320U
++#define RURIHV_OPS_OFF_GET_TIME                 360U
++#define RURIHV_OPS_OFF_HYP_ALLOC                392U
++#define RURIHV_OPS_OFF_HYP_FREE                 400U
++
++/* Raw little-endian u32 KCFI type hashes (Clang KCFI + CONFIG_CFI_ICALL_NORMALIZE_INTEGERS) */
++#define RURIHV_KCFI_OPS_CREATE_PRIVATE_MAPPING  0xc6e3db7fU
++#define RURIHV_KCFI_OPS_FIXMAP_MAP              0x1b587ce9U
++#define RURIHV_KCFI_OPS_FIXMAP_UNMAP            0xe5c47d60U
++#define RURIHV_KCFI_OPS_FLUSH_DCACHE_TO_POC     0xa5ca5445U
++#define RURIHV_KCFI_OPS_UPDATE_HCR_EL2          0x4507bf62U
++#define RURIHV_KCFI_OPS_UPDATE_HFGWTR_EL2       0x4507bf62U
++#define RURIHV_KCFI_OPS_REG_HOST_PERM_FAULT     0x95a15b7fU
++#define RURIHV_KCFI_OPS_HOST_S2_MOD_PROT        0x41166eaeU
++#define RURIHV_KCFI_OPS_HOST_S2_GET_LEAF        0xeb23eda9U
++#define RURIHV_KCFI_OPS_REG_HOST_SMC            0x514b5177U
++#define RURIHV_KCFI_OPS_REG_DEFAULT_TRAP        0x514b5177U
++#define RURIHV_KCFI_OPS_REG_PSCI_NOTIFIER       0x3ae4a3f6U
++#define RURIHV_KCFI_OPS_PIN_SHARED_MEM          0x6f19f500U
++#define RURIHV_KCFI_OPS_UNPIN_SHARED_MEM        0xfffee5e4U
++#define RURIHV_KCFI_OPS_MEMCPY                  0xe8e0b01fU
++#define RURIHV_KCFI_OPS_MEMSET                  0x97dfff63U
++#define RURIHV_KCFI_OPS_HYP_PRINTK              0x1f4d231bU
++#define RURIHV_KCFI_OPS_HYP_SMP_PROCESSOR_ID    0x6fbb3035U
++#define RURIHV_KCFI_OPS_GET_TIME                0xc006287dU
++#define RURIHV_KCFI_OPS_HYP_ALLOC               0x1b587ce9U
++#define RURIHV_KCFI_OPS_HYP_FREE                0x0ef81b7dU
++
++#define RURIHV_KCFI_CB_MODULE_INIT              0xf175f853U
++#define RURIHV_KCFI_CB_DEFAULT_TRAP             0x422f2fbfU
++#define RURIHV_KCFI_CB_PERM_FAULT               0xac9f3860U
++#define RURIHV_KCFI_CB_HOST_HCALL               0xb92115ebU
++#define RURIHV_KCFI_CB_DYNAMIC_HVC              0x878c2790U
++
++#endif /* RURIHV_KERNEL_PKVM_OFFSETS_H */
+diff --git a/drivers/rurihv/rurihv_drv.c b/drivers/rurihv/rurihv_drv.c
+new file mode 100644
+index 0000000..959372b
+--- /dev/null
++++ b/drivers/rurihv/rurihv_drv.c
+@@ -0,0 +1,798 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * RuriHV Pure NS-EL2 Hypervisor Framework EL1 Companion Driver (`kernel/rurihv_drv.c`).
++ *
++ * Provides SELinux-compatible `prctl(RURIHV_PRCTL_OPTION, ...)` supercall transport,
++ * dynamic NS-EL2 `.ko` ELF64 relocation & page donation, shared SPSC event ring draining,
++ * generic VMA base resolution, and targeted task-switch watch routing.
++ */
++
++#ifdef __KERNEL__
++
++#include <linux/arm-smccc.h>
++#include <linux/cred.h>
++#include <linux/dcache.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/mm.h>
++#include <linux/mmap_lock.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/percpu.h>
++#include <linux/pid.h>
++#include <linux/random.h>
++#include <linux/rcupdate.h>
++#include <linux/sched/mm.h>
++#include <linux/sched/signal.h>
++#include <linux/sched/task.h>
++#include <linux/slab.h>
++#include <linux/smp.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++#include <linux/uidgid.h>
++#include <linux/version.h>
++#include <linux/wait.h>
++#if IS_ENABLED(CONFIG_RURIHV_MISCDEV)
++#include <linux/miscdevice.h>
++#endif
++#include <asm/kvm_host.h>
++#include <asm/kvm_mmu.h>
++#include <asm/kvm_pkvm_module.h>
++#include <asm/memory.h>
++
++#ifdef MODULE
++#include <linux/moduleparam.h>
++#else
++#include <asm/kvm_pkvm.h>
++#include <asm/sections.h>
++#endif
++
++#include "rurihv_internal.h"
++
++#ifndef ARM_SMCCC_OWNER_VENDOR_HYP
++#define ARM_SMCCC_OWNER_VENDOR_HYP 6
++#endif
++
++#ifdef MODULE
++static bool s2_xom_supported = IS_ENABLED(CONFIG_RURIHV_XOM_S2);
++module_param(s2_xom_supported, bool, 0444);
++#else
++static const bool s2_xom_supported = true;
++#endif
++
++extern int kvm_nvhe_sym(rurihv_el2_module_init)(const struct pkvm_module_ops *ops);
++extern void kvm_nvhe_sym(rurihv_el2_hvc_handler)(struct user_pt_regs *regs);
++#ifndef MODULE
++extern const struct pkvm_module_ops kvm_nvhe_sym(module_ops);
++bool rurihv_watch_active;
++void rurihv_on_task_switch(struct task_struct *prev, struct task_struct *next);
++#endif
++int rurihv_handle_prctl(int option,
++                         unsigned long arg2,
++                         unsigned long arg3,
++                         unsigned long arg4,
++                         unsigned long arg5,
++                         long *out_ret);
++
++#define RURIHV_S2_POOL_ORDER 6U
++
++struct rurihv_drv_state {
++    struct mutex lock;
++    wait_queue_head_t event_wq;
++    struct rurihv_shared_cfg *cfg_virt;
++    void *ring_virt;
++    size_t ring_bytes;
++    __u32 ring_slots;
++    void *aux_virt;
++    void *s2_pool_virt;
++    unsigned long pkvm_token;
++    unsigned long ops_hyp_va;
++    int hvc_call_id;
++    bool ready;
++    bool uid_bound;
++    uid_t owner_uid;
++    unsigned long target_pgd_pa;
++    uid_t cold_watch_uid;
++    __u32 last_watch_sync_seq;
++};
++
++static struct rurihv_drv_state g_drv = {
++    .hvc_call_id = -1,
++};
++
++static inline bool ring_has_pending_events(void)
++{
++    const struct rurihv_ring_hdr *hdr = (const struct rurihv_ring_hdr *)g_drv.ring_virt;
++    if (!hdr)
++        return false;
++    return READ_ONCE(hdr->write_idx) != READ_ONCE(hdr->read_idx);
++}
++
++static long rurihv_hvc_call(unsigned long op, unsigned long a1, unsigned long a2, unsigned long a3)
++{
++    struct arm_smccc_res res;
++
++    if (g_drv.hvc_call_id < 0)
++        return -ENODEV;
++
++    arm_smccc_1_1_hvc(
++        ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, ARM_SMCCC_SMC_64,
++                           ARM_SMCCC_OWNER_VENDOR_HYP, g_drv.hvc_call_id),
++        op, a1, a2, a3, 0, 0, 0, &res);
++    return (long)res.a0;
++}
++
++#ifndef MODULE
++static DEFINE_PER_CPU(bool, rurihv_cpu_armed);
++#endif
++
++static void rurihv_cpu_sync_ipi(void *info)
++{
++    unsigned long enable = (unsigned long)info;
++#ifndef MODULE
++    unsigned long target_pgd = READ_ONCE(g_drv.target_pgd_pa);
++    struct mm_struct *cur_mm = current ? READ_ONCE(current->mm) : NULL;
++    unsigned long cur_pgd = cur_mm
++        ? ((unsigned long)virt_to_phys(READ_ONCE(cur_mm->pgd)) & 0x0000FFFFFFFFFFFEUL)
++        : 0UL;
++    bool now_armed = (enable != 0UL) && (target_pgd != 0UL) && (cur_pgd == target_pgd);
++    unsigned long target_hint = now_armed ? 1UL : 0UL;
++#else
++    unsigned long target_hint = 2UL;
++#endif
++
++    (void)rurihv_hvc_call(RURIHV_HVC_OP_CPU_SYNC, enable, target_hint, 0);
++#ifndef MODULE
++    __this_cpu_write(rurihv_cpu_armed, now_armed);
++#endif
++}
++
++#ifndef MODULE
++void rurihv_on_task_switch(struct task_struct *prev, struct task_struct *next)
++{
++    unsigned long target_pgd;
++    uid_t cold_uid;
++    bool was_armed = __this_cpu_read(rurihv_cpu_armed);
++    struct mm_struct *prev_mm;
++    struct mm_struct *next_mm;
++    unsigned long prev_pgd = 0UL;
++    unsigned long next_pgd = 0UL;
++    uid_t next_uid = 0;
++    bool prev_hit = was_armed;
++    bool next_hit = false;
++    unsigned long next_tid;
++    unsigned long uid_tgid;
++    long bound_pgd;
++
++    if (unlikely(!READ_ONCE(g_drv.ready)))
++        return;
++
++    target_pgd = READ_ONCE(g_drv.target_pgd_pa);
++    cold_uid = READ_ONCE(g_drv.cold_watch_uid);
++    if (unlikely(!was_armed && target_pgd == 0UL && cold_uid == 0))
++        return;
++
++    prev_mm = prev ? (READ_ONCE(prev->mm) ? READ_ONCE(prev->mm) : READ_ONCE(prev->active_mm)) : NULL;
++    next_mm = next ? READ_ONCE(next->mm) : NULL;
++
++    if (!prev_hit && prev_mm) {
++        prev_pgd = (unsigned long)virt_to_phys(READ_ONCE(prev_mm->pgd)) & 0x0000FFFFFFFFFFFEUL;
++        if (target_pgd != 0UL && prev_pgd == target_pgd)
++            prev_hit = true;
++    }
++    if (next_mm) {
++        next_pgd = (unsigned long)virt_to_phys(READ_ONCE(next_mm->pgd)) & 0x0000FFFFFFFFFFFEUL;
++        if (target_pgd != 0UL && next_pgd == target_pgd)
++            next_hit = true;
++        if (cold_uid != 0) {
++            const struct cred *nc = rcu_dereference_raw(next->cred);
++            next_uid = nc ? __kuid_val(nc->uid) : 0;
++            if (next_uid == cold_uid)
++                next_hit = true;
++        }
++    }
++    if (!next_hit && cold_uid != 0 && prev && READ_ONCE(prev->mm) != NULL && prev_mm) {
++        prev_pgd = (unsigned long)virt_to_phys(READ_ONCE(prev_mm->pgd)) & 0x0000FFFFFFFFFFFEUL;
++        if (prev_pgd != 0UL) {
++            const struct cred *pc = rcu_dereference_raw(prev->cred);
++            uid_t prev_uid = pc ? __kuid_val(pc->uid) : 0;
++            if (prev_uid == cold_uid) {
++                unsigned long prev_ut = (((unsigned long)(__u32)prev->tgid) << 32) | (__u32)prev_uid;
++                bound_pgd = rurihv_hvc_call(RURIHV_HVC_OP_CTX_SWITCH, prev_pgd,
++                                             (unsigned long)task_stack_page(prev), prev_ut);
++                if (bound_pgd > 0) {
++                    WRITE_ONCE(g_drv.target_pgd_pa, (unsigned long)bound_pgd);
++                    WRITE_ONCE(g_drv.cold_watch_uid, 0);
++                    target_pgd = (unsigned long)bound_pgd;
++                    if (next_pgd == target_pgd)
++                        next_hit = true;
++                }
++                prev_hit = true;
++            }
++        }
++    }
++
++    if (likely(!prev_hit && !next_hit))
++        return;
++
++    next_tid = next ? (unsigned long)task_stack_page(next) : 1UL;
++    uid_tgid = next ? ((((unsigned long)(__u32)next->tgid) << 32) | (__u32)next_uid) : 0UL;
++    bound_pgd = rurihv_hvc_call(RURIHV_HVC_OP_CTX_SWITCH, next_pgd, next_tid, uid_tgid);
++    if (unlikely(cold_uid != 0 && bound_pgd > 0)) {
++        WRITE_ONCE(g_drv.target_pgd_pa, (unsigned long)bound_pgd);
++        WRITE_ONCE(g_drv.cold_watch_uid, 0);
++    }
++    __this_cpu_write(rurihv_cpu_armed, next_hit);
++}
++#endif
++
++static bool rurihv_uid_has_live_task(uid_t uid)
++{
++    struct task_struct *p;
++    bool alive = false;
++
++    rcu_read_lock();
++    for_each_process(p) {
++        if (__kuid_val(task_uid(p)) == uid && READ_ONCE(p->mm) != NULL) {
++            alive = true;
++            break;
++        }
++    }
++    rcu_read_unlock();
++    return alive;
++}
++
++static int rurihv_resolve_target_module(struct rurihv_mod_query *q)
++{
++    struct task_struct *task = NULL;
++    struct mm_struct *mm;
++    struct vm_area_struct *vma;
++    __u64 lowest = 0;
++    bool found = false;
++
++    q->module_name[sizeof(q->module_name) - 1] = '\0';
++    if ((q->tgid == 0 && q->reserved == 0) || q->module_name[0] == '\0')
++        return -EINVAL;
++
++    if (q->tgid != 0) {
++        struct pid *pid_struct = find_get_pid((pid_t)q->tgid);
++        if (pid_struct) {
++            task = get_pid_task(pid_struct, PIDTYPE_PID);
++            put_pid(pid_struct);
++        }
++    }
++
++    if (!task && q->reserved != 0) {
++        struct task_struct *p;
++        uid_t want_uid = (uid_t)q->reserved;
++        rcu_read_lock();
++        for_each_process(p) {
++            if (__kuid_val(task_uid(p)) == want_uid && READ_ONCE(p->mm) != NULL) {
++                get_task_struct(p);
++                task = p;
++                break;
++            }
++        }
++        rcu_read_unlock();
++    }
++
++    if (!task)
++        return -ESRCH;
++
++    mm = get_task_mm(task);
++    put_task_struct(task);
++    if (!mm)
++        return -EINVAL;
++
++    mmap_read_lock(mm);
++    {
++        VMA_ITERATOR(vmi, mm, 0);
++        for_each_vma(vmi, vma) {
++            const char *dname;
++            if (!vma->vm_file || !vma->vm_file->f_path.dentry)
++                continue;
++            dname = (const char *)vma->vm_file->f_path.dentry->d_name.name;
++            if (dname && strcmp(dname, q->module_name) == 0) {
++                if (!found || vma->vm_start < lowest) {
++                    lowest = (__u64)vma->vm_start;
++                    found = true;
++                }
++            }
++        }
++    }
++    mmap_read_unlock(mm);
++    mmput(mm);
++
++    if (!found)
++        return -ENOENT;
++    q->base_gva = lowest;
++    return 0;
++}
++
++static long rurihv_drain_events(struct rurihv_event __user *ubuf,
++                                 size_t max_items,
++                                 __u64 __user *out_dropped)
++{
++    struct rurihv_ring_hdr *hdr;
++    const struct rurihv_event *slots;
++    __u64 mask;
++    __u64 w;
++    __u64 r;
++    __u64 dropped;
++    size_t limit;
++    size_t count = 0;
++    long err = 0;
++
++    if (!g_drv.ring_virt || g_drv.ring_slots < 2U)
++        return -ENODEV;
++    if (max_items > 0 && !ubuf)
++        return -EFAULT;
++
++    hdr = (struct rurihv_ring_hdr *)g_drv.ring_virt;
++    slots = (const struct rurihv_event *)((const __u8 *)g_drv.ring_virt + sizeof(struct rurihv_ring_hdr));
++    mask = (__u64)(g_drv.ring_slots - 1U);
++    limit = max_items < (size_t)g_drv.ring_slots ? max_items : (size_t)g_drv.ring_slots;
++
++    mutex_lock(&g_drv.lock);
++    w = smp_load_acquire(&hdr->write_idx);
++    r = READ_ONCE(hdr->read_idx);
++
++    while (count < limit && r != w) {
++        size_t idx = (size_t)(r & mask);
++        if (copy_to_user(ubuf + count, &slots[idx], sizeof(struct rurihv_event))) {
++            err = -EFAULT;
++            break;
++        }
++        r++;
++        count++;
++    }
++
++    if (count > 0)
++        smp_store_release(&hdr->read_idx, r);
++    dropped = READ_ONCE(hdr->dropped_events);
++    mutex_unlock(&g_drv.lock);
++
++    if (count == 0 && err != 0)
++        return err;
++    if (out_dropped && copy_to_user(out_dropped, &dropped, sizeof(dropped)))
++        return count > 0 ? (long)count : -EFAULT;
++    return (long)count;
++}
++
++static long rurihv_wait_events(unsigned long timeout_ms)
++{
++    unsigned long clamped_ms = (timeout_ms == 0 || timeout_ms > 1000UL) ? 25UL : timeout_ms;
++    long ret = wait_event_interruptible_timeout(
++        g_drv.event_wq, ring_has_pending_events(), msecs_to_jiffies(clamped_ms));
++    const struct rurihv_ring_hdr *hdr;
++
++    if (ret < 0)
++        return ret;
++    if (!g_drv.ring_virt)
++        return 0;
++    hdr = (const struct rurihv_ring_hdr *)g_drv.ring_virt;
++    return (long)(__u32)(READ_ONCE(hdr->write_idx) - READ_ONCE(hdr->read_idx));
++}
++
++#include "rurihv_el2_loader.h"
++
++int rurihv_handle_prctl(int option,
++                         unsigned long arg2,
++                         unsigned long arg3,
++                         unsigned long arg4,
++                         unsigned long arg5,
++                         long *out_ret)
++{
++    uid_t caller_uid;
++
++    if (likely((unsigned int)option != (unsigned int)RURIHV_PRCTL_OPTION))
++        return 0;
++    if (unlikely(!READ_ONCE(g_drv.ready) || !out_ret))
++        return 0;
++
++    caller_uid = __kuid_val(current_uid());
++
++    if (arg2 == RURIHV_PR_INIT_KEY) {
++        __u8 new_key[32];
++        long rc;
++
++        if (arg3 == 0 || arg4 != 0 || arg5 != 0)
++            return 0;
++        if (copy_from_user(new_key, (const void __user *)arg3, sizeof(new_key))) {
++            memzero_explicit(new_key, sizeof(new_key));
++            return 0;
++        }
++
++        mutex_lock(&g_drv.lock);
++        if (g_drv.uid_bound &&
++            caller_uid != g_drv.owner_uid &&
++            caller_uid != 0 &&
++            rurihv_uid_has_live_task(g_drv.owner_uid)) {
++            mutex_unlock(&g_drv.lock);
++            memzero_explicit(new_key, sizeof(new_key));
++            return 0;
++        }
++        memcpy(g_drv.cfg_virt->session_key, new_key, sizeof(new_key));
++        rc = rurihv_hvc_call(
++            RURIHV_HVC_OP_BOOTSTRAP,
++            (unsigned long)virt_to_phys(g_drv.cfg_virt),
++            (unsigned long)g_drv.cfg_virt->hyp_physvirt_offset,
++            g_drv.ops_hyp_va);
++        if (rc == 0 && caller_uid != 0) {
++            g_drv.owner_uid = caller_uid;
++            g_drv.uid_bound = true;
++        }
++        mutex_unlock(&g_drv.lock);
++        memzero_explicit(new_key, sizeof(new_key));
++
++        *out_ret = rc;
++        return 1;
++    }
++
++    mutex_lock(&g_drv.lock);
++    if (caller_uid != 0 && (!g_drv.uid_bound || caller_uid != g_drv.owner_uid)) {
++        mutex_unlock(&g_drv.lock);
++        return 0;
++    }
++    mutex_unlock(&g_drv.lock);
++
++    switch (arg2) {
++    case RURIHV_PR_CORE_INFO:
++        *out_ret = rurihv_query_core_info((struct rurihv_core_info __user *)arg3);
++        return 1;
++    case RURIHV_PR_DRAIN_EVENTS:
++        *out_ret = rurihv_drain_events(
++            (struct rurihv_event __user *)arg3,
++            (size_t)arg4,
++            (__u64 __user *)arg5);
++        return 1;
++    case RURIHV_PR_WAIT_EVENT:
++        *out_ret = rurihv_wait_events(arg3);
++        return 1;
++    case RURIHV_PR_RESOLVE_MOD: {
++        struct rurihv_mod_query q;
++        int rc;
++        if (arg3 == 0 || copy_from_user(&q, (const void __user *)arg3, sizeof(q))) {
++            *out_ret = -EFAULT;
++            return 1;
++        }
++        rc = rurihv_resolve_target_module(&q);
++        if (rc == 0 && copy_to_user((void __user *)arg3, &q, sizeof(q))) {
++            *out_ret = -EFAULT;
++            return 1;
++        }
++        *out_ret = rc;
++        return 1;
++    }
++    case RURIHV_PR_EL2_INSMOD:
++        *out_ret = rurihv_el2_insmod((struct rurihv_el2_insmod_req __user *)arg3);
++        return 1;
++    case RURIHV_PR_EL2_RMMOD:
++        *out_ret = rurihv_el2_rmmod((__u32)arg3);
++        return 1;
++    case RURIHV_PR_EL2_LSMOD:
++        *out_ret = rurihv_el2_lsmod((struct rurihv_el2_mod_info __user *)arg3, (size_t)arg4);
++        return 1;
++    case RURIHV_PR_EL2_MOD_CALL:
++        *out_ret = rurihv_el2_mod_call((struct rurihv_el2_mod_call __user *)arg3);
++        return 1;
++    case RURIHV_PR_SET_SCOPE:
++        *out_ret = rurihv_set_scope_uids((const __u32 __user *)arg3, (size_t)arg4);
++        return 1;
++    default:
++        *out_ret = -EINVAL;
++        return 1;
++    }
++}
++
++#if IS_ENABLED(CONFIG_RURIHV_MISCDEV)
++static long rurihv_misc_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
++{
++    struct rurihv_ioctl_supercall sc;
++    long ret = -EINVAL;
++
++    (void)filp;
++    if (cmd != RURIHV_IOC_SUPERCALL)
++        return -ENOTTY;
++    if (copy_from_user(&sc, (const void __user *)arg, sizeof(sc)))
++        return -EFAULT;
++
++    if (!rurihv_handle_prctl((int)RURIHV_PRCTL_OPTION,
++                             (unsigned long)sc.subcmd,
++                             (unsigned long)sc.arg3,
++                             (unsigned long)sc.arg4,
++                             (unsigned long)sc.arg5,
++                             &ret))
++        return -EACCES;
++
++    sc.result = (__s64)ret;
++    if (copy_to_user((void __user *)arg, &sc, sizeof(sc)))
++        return -EFAULT;
++    return ret < 0 ? ret : 0;
++}
++
++static const struct file_operations rurihv_misc_fops = {
++    .owner          = THIS_MODULE,
++    .unlocked_ioctl = rurihv_misc_ioctl,
++    .compat_ioctl   = compat_ptr_ioctl,
++};
++
++static struct miscdevice rurihv_miscdev = {
++    .minor = MISC_DYNAMIC_MINOR,
++    .name  = RURIHV_DEV_NAME,
++    .fops  = &rurihv_misc_fops,
++    .mode  = 0600,
++};
++
++static bool g_misc_registered;
++#endif
++
++static void rurihv_free_buffers(void)
++{
++    if (g_drv.ring_virt) {
++        free_pages_exact(g_drv.ring_virt, g_drv.ring_bytes);
++        g_drv.ring_virt = NULL;
++    }
++    if (g_drv.s2_pool_virt) {
++        free_pages((unsigned long)g_drv.s2_pool_virt, RURIHV_S2_POOL_ORDER);
++        g_drv.s2_pool_virt = NULL;
++    }
++    if (g_drv.aux_virt) {
++        free_page((unsigned long)g_drv.aux_virt);
++        g_drv.aux_virt = NULL;
++    }
++    if (g_drv.cfg_virt) {
++        free_page((unsigned long)g_drv.cfg_virt);
++        g_drv.cfg_virt = NULL;
++    }
++}
++
++#ifndef MODULE
++static int rurihv_share_range_with_hyp(void *virt, size_t bytes)
++{
++    unsigned long base_pfn = virt_to_phys(virt) >> PAGE_SHIFT;
++    size_t nr_pages = PAGE_ALIGN(bytes) >> PAGE_SHIFT;
++    size_t i;
++
++    for (i = 0; i < nr_pages; ++i) {
++        int rc = kvm_call_refill_hyp_nvhe(__pkvm_host_share_hyp, base_pfn + i);
++        if (rc) {
++            while (i > 0) {
++                --i;
++                (void)kvm_call_hyp_nvhe(__pkvm_host_unshare_hyp, base_pfn + i);
++            }
++            return rc;
++        }
++    }
++    return 0;
++}
++
++static void rurihv_unshare_range_from_hyp(void *virt, size_t bytes)
++{
++    unsigned long base_pfn;
++    size_t nr_pages;
++    size_t i;
++
++    if (!virt || bytes == 0)
++        return;
++    base_pfn = virt_to_phys(virt) >> PAGE_SHIFT;
++    nr_pages = PAGE_ALIGN(bytes) >> PAGE_SHIFT;
++    for (i = 0; i < nr_pages; ++i)
++        (void)kvm_call_hyp_nvhe(__pkvm_host_unshare_hyp, base_pfn + i);
++}
++
++static int rurihv_share_all_buffers(void)
++{
++    int rc;
++
++    rc = rurihv_share_range_with_hyp(g_drv.cfg_virt, PAGE_SIZE);
++    if (rc)
++        return rc;
++    rc = rurihv_share_range_with_hyp(g_drv.aux_virt, PAGE_SIZE);
++    if (rc)
++        goto err_cfg;
++    rc = rurihv_share_range_with_hyp(g_drv.s2_pool_virt, (1UL << RURIHV_S2_POOL_ORDER) * PAGE_SIZE);
++    if (rc)
++        goto err_aux;
++    rc = rurihv_share_range_with_hyp(g_drv.ring_virt, g_drv.ring_bytes);
++    if (rc)
++        goto err_s2;
++    return 0;
++
++err_s2:
++    rurihv_unshare_range_from_hyp(g_drv.s2_pool_virt, (1UL << RURIHV_S2_POOL_ORDER) * PAGE_SIZE);
++err_aux:
++    rurihv_unshare_range_from_hyp(g_drv.aux_virt, PAGE_SIZE);
++err_cfg:
++    rurihv_unshare_range_from_hyp(g_drv.cfg_virt, PAGE_SIZE);
++    return rc;
++}
++
++static void rurihv_unshare_all_buffers(void)
++{
++    rurihv_unshare_range_from_hyp(g_drv.ring_virt, g_drv.ring_bytes);
++    rurihv_unshare_range_from_hyp(g_drv.s2_pool_virt, (1UL << RURIHV_S2_POOL_ORDER) * PAGE_SIZE);
++    rurihv_unshare_range_from_hyp(g_drv.aux_virt, PAGE_SIZE);
++    rurihv_unshare_range_from_hyp(g_drv.cfg_virt, PAGE_SIZE);
++}
++
++static int __init rurihv_early_hvc_init(void)
++{
++    int rc;
++
++    if (!is_protected_kvm_enabled() || !is_kvm_arm_initialised())
++        return 0;
++
++    g_drv.ops_hyp_va = (unsigned long)kern_hyp_va(lm_alias(&kvm_nvhe_sym(module_ops)));
++    rc = __pkvm_register_el2_call(
++        (unsigned long)kern_hyp_va(lm_alias(kvm_nvhe_sym(rurihv_el2_hvc_handler))));
++    if (rc < 0) {
++        pr_err("rurihv: early __pkvm_register_el2_call failed (%d)\n", rc);
++        return rc;
++    }
++    g_drv.hvc_call_id = rc;
++    return 0;
++}
++device_initcall(rurihv_early_hvc_init);
++#endif
++
++static int __init rurihv_drv_init(void)
++{
++    int rc;
++    struct rurihv_ring_hdr *hdr;
++    size_t raw_bytes = sizeof(struct rurihv_ring_hdr) +
++                       (size_t)RURIHV_DEFAULT_SLOTS * sizeof(struct rurihv_event);
++
++    if (!is_protected_kvm_enabled())
++        return -EOPNOTSUPP;
++#ifndef MODULE
++    if (g_drv.hvc_call_id < 0)
++        return -EOPNOTSUPP;
++#endif
++
++    mutex_init(&g_drv.lock);
++    init_waitqueue_head(&g_drv.event_wq);
++    g_drv.ring_slots = RURIHV_DEFAULT_SLOTS;
++    g_drv.ring_bytes = PAGE_ALIGN(raw_bytes);
++#ifdef MODULE
++    g_drv.hvc_call_id = -1;
++    g_drv.ops_hyp_va = 0UL;
++#endif
++    g_drv.ready = false;
++    g_drv.uid_bound = false;
++
++    g_drv.cfg_virt = (struct rurihv_shared_cfg *)get_zeroed_page(GFP_KERNEL);
++    g_drv.aux_virt = (void *)get_zeroed_page(GFP_KERNEL);
++    g_drv.s2_pool_virt = (void *)__get_free_pages(GFP_KERNEL | __GFP_ZERO, RURIHV_S2_POOL_ORDER);
++    g_drv.ring_virt = alloc_pages_exact(g_drv.ring_bytes, GFP_KERNEL | __GFP_ZERO);
++    if (!g_drv.cfg_virt || !g_drv.aux_virt || !g_drv.s2_pool_virt || !g_drv.ring_virt) {
++        rc = -ENOMEM;
++        goto err_free;
++    }
++
++    /* Initialize shared lock-free SPSC ring header at framework boot */
++    hdr = (struct rurihv_ring_hdr *)g_drv.ring_virt;
++    hdr->slot_mask = g_drv.ring_slots - 1U;
++    hdr->slot_size = sizeof(struct rurihv_event);
++
++    g_drv.cfg_virt->magic = RURIHV_CFG_MAGIC;
++#ifdef MODULE
++    g_drv.cfg_virt->hyp_physvirt_offset = 0;
++#else
++    g_drv.cfg_virt->hyp_physvirt_offset =
++        (__s64)(virt_to_phys(g_drv.cfg_virt) - (unsigned long)kern_hyp_va(g_drv.cfg_virt));
++#endif
++    g_drv.cfg_virt->kimage_voffset = kimage_voffset;
++    g_drv.cfg_virt->memstart_addr = memstart_addr;
++    g_drv.cfg_virt->page_offset = PAGE_OFFSET;
++    g_drv.cfg_virt->init_task_kva = (__u64)(uintptr_t)&init_task;
++#ifdef MODULE
++    g_drv.cfg_virt->kimage_start_kva =
++        ((__u64)(uintptr_t)&init_task > RURIHV_KIMAGE_SIZE &&
++         (__u64)(uintptr_t)&init_task - RURIHV_KIMAGE_SIZE >= RURIHV_KIMAGE_BASE)
++            ? ((__u64)(uintptr_t)&init_task - RURIHV_KIMAGE_SIZE)
++            : RURIHV_KIMAGE_BASE;
++    g_drv.cfg_virt->kimage_end_kva = (__u64)(uintptr_t)&init_task + RURIHV_KIMAGE_SIZE;
++#else
++    g_drv.cfg_virt->kimage_start_kva = (__u64)(uintptr_t)_text;
++    g_drv.cfg_virt->kimage_end_kva = (__u64)(uintptr_t)_end;
++#endif
++    g_drv.cfg_virt->ring_pa = virt_to_phys(g_drv.ring_virt);
++    g_drv.cfg_virt->ring_bytes = g_drv.ring_bytes;
++    g_drv.cfg_virt->ring_slots = g_drv.ring_slots;
++    g_drv.cfg_virt->s2_xom_supported = s2_xom_supported ? 1U : 0U;
++    g_drv.cfg_virt->aux_buf_pa = virt_to_phys(g_drv.aux_virt);
++    g_drv.cfg_virt->s2_pool_pa = virt_to_phys(g_drv.s2_pool_virt);
++    g_drv.cfg_virt->s2_pool_pages = 1U << RURIHV_S2_POOL_ORDER;
++    get_random_bytes(g_drv.cfg_virt->session_key, sizeof(g_drv.cfg_virt->session_key));
++
++#ifdef MODULE
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
++    rc = pkvm_load_el2_module(kvm_nvhe_sym(rurihv_el2_module_init));
++#else
++    rc = pkvm_load_el2_module(kvm_nvhe_sym(rurihv_el2_module_init), &g_drv.pkvm_token);
++#endif
++    if (rc) {
++        pr_err("rurihv: pkvm_load_el2_module failed (%d)\n", rc);
++        goto err_free;
++    }
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
++    rc = pkvm_register_el2_mod_call(kvm_nvhe_sym(rurihv_el2_hvc_handler));
++#else
++    rc = pkvm_register_el2_call(kvm_nvhe_sym(rurihv_el2_hvc_handler));
++#endif
++    if (rc < 0) {
++        pr_err("rurihv: pkvm_register_el2_mod_call failed (%d)\n", rc);
++        goto err_free;
++    }
++    g_drv.hvc_call_id = rc;
++#else
++    rc = rurihv_share_all_buffers();
++    if (rc) {
++        pr_err("rurihv: host_share_hyp failed (%d)\n", rc);
++        goto err_free;
++    }
++#endif
++
++    rc = (int)rurihv_hvc_call(
++        RURIHV_HVC_OP_BOOTSTRAP,
++        (unsigned long)virt_to_phys(g_drv.cfg_virt),
++        (unsigned long)g_drv.cfg_virt->hyp_physvirt_offset,
++        g_drv.ops_hyp_va);
++    if (rc) {
++        pr_err("rurihv: EL2 framework bootstrap failed (%d)\n", rc);
++        goto err_unshare;
++    }
++
++#if IS_ENABLED(CONFIG_RURIHV_MISCDEV)
++    rc = misc_register(&rurihv_miscdev);
++    if (rc) {
++        pr_err("rurihv: misc_register(/dev/%s) failed (%d)\n", RURIHV_DEV_NAME, rc);
++        (void)rurihv_hvc_call(RURIHV_HVC_OP_TEARDOWN, 0, 0, 0);
++        goto err_unshare;
++    }
++    g_misc_registered = true;
++#endif
++
++    WRITE_ONCE(g_drv.ready, true);
++    pr_info("rurihv: NS-EL2 modular framework ready (abi=v%u, hvc=%d, slots=%u)\n",
++            RURIHV_CORE_ABI_VERSION, g_drv.hvc_call_id, g_drv.ring_slots);
++    return 0;
++
++err_unshare:
++#ifndef MODULE
++    rurihv_unshare_all_buffers();
++#endif
++err_free:
++    rurihv_free_buffers();
++    return rc;
++}
++
++#ifdef MODULE
++static void __exit rurihv_drv_exit(void)
++{
++#if IS_ENABLED(CONFIG_RURIHV_MISCDEV)
++    if (g_misc_registered) {
++        misc_deregister(&rurihv_miscdev);
++        g_misc_registered = false;
++    }
++#endif
++    WRITE_ONCE(g_drv.ready, false);
++    on_each_cpu(rurihv_cpu_sync_ipi, (void *)0UL, 1);
++    (void)rurihv_hvc_call(RURIHV_HVC_OP_TEARDOWN, 0, 0, 0);
++    rurihv_free_buffers();
++}
++
++module_init(rurihv_drv_init);
++module_exit(rurihv_drv_exit);
++#else
++late_initcall(rurihv_drv_init);
++#endif
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("RuriHV ARMv9 NS-EL2 Hypervisor Module Framework");
++MODULE_AUTHOR("RuriHV Project");
++
++#endif /* __KERNEL__ */
+diff --git a/drivers/rurihv/rurihv_el2_glue.c b/drivers/rurihv/rurihv_el2_glue.c
+new file mode 100644
+index 0000000..4d1ea4c
+--- /dev/null
++++ b/drivers/rurihv/rurihv_el2_glue.c
+@@ -0,0 +1,1792 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * RuriHV Pure NS-EL2 Hypervisor Module Framework Core (`kernel/rurihv_el2_glue.c`).
++ *
++ * Compiled directly into `vmlinux` `.hyp.text` (`kvm_nvhe.o`). Provides dynamic
++ * `.ko` VA allocation & page mapping, multi-module
++ * trap / Stage-2 / context-switch / RPC hook dispatch, Stage-2 page pool management,
++ * and cycle-exact PMUv3 + `CNTVOFF_EL2` timing compensation services to loaded EL2 modules.
++ */
++
++#include "rurihv_internal.h"
++#if defined(MODULE) && defined(__KERNEL__)
++#include <asm/kvm_pkvm_module.h>
++#endif
++
++struct pkvm_module_ops;
++int rurihv_el2_module_init(const struct pkvm_module_ops *ops);
++int rurihv_el2_perm_fault_handler(struct user_pt_regs *regs, __u64 esr, __u64 ipa);
++bool rurihv_el2_default_trap_handler(struct user_pt_regs *regs);
++void rurihv_el2_hvc_handler(struct user_pt_regs *regs);
++bool rurihv_el2_resolve_user_fault_ipa(__u64 far_el2, __u64 *out_ipa);
++void rurihv_el2_on_host_s2_fault(__u64 ipa);
++
++typedef int (*pkvm_perm_fault_cb_t)(struct user_pt_regs *regs, __u64 esr, __u64 ipa);
++typedef bool (*pkvm_default_trap_cb_t)(struct user_pt_regs *regs);
++
++#define HFGWTR_EL2_TTBR0_EL1_BIT (1ULL << 36)
++
++struct rurihv_el2_runtime {
++    const void *ops_table;
++    bool initialized;
++    __s64 physvirt_offset;
++    __u64 kimage_voffset;
++    __s64 memstart_addr;
++    __u64 page_offset;
++    __u64 init_task_kva;
++    __u64 kimage_start_kva;
++    __u64 kimage_end_kva;
++    struct rurihv_shared_cfg *cfg_hyp;
++    __u8 *ring_hyp;
++    __u64 ring_bytes;
++    __u32 ring_slots;
++    __u8 *aux_hyp;
++    __u8 *s2_pool_hyp;
++    __u64 s2_pool_pa;
++    __u32 s2_pool_pages;
++    __u32 s2_pool_used;
++};
++
++static struct rurihv_el2_runtime g_rt;
++
++#undef memcpy
++#undef memset
++#undef memcmp
++#undef memmove
++
++__attribute__((weak)) void *memcpy(void *dst, const void *src, size_t n)
++{
++    unsigned char *d = (unsigned char *)dst;
++    const unsigned char *s = (const unsigned char *)src;
++    for (size_t i = 0; i < n; ++i)
++        d[i] = s[i];
++    return dst;
++}
++
++__attribute__((weak)) void *memset(void *dst, int c, size_t n)
++{
++    unsigned char *d = (unsigned char *)dst;
++    unsigned char v = (unsigned char)c;
++    for (size_t i = 0; i < n; ++i)
++        d[i] = v;
++    return dst;
++}
++
++__attribute__((weak)) int memcmp(const void *s1, const void *s2, size_t n)
++{
++    const unsigned char *a = (const unsigned char *)s1;
++    const unsigned char *b = (const unsigned char *)s2;
++    for (size_t i = 0; i < n; ++i) {
++        if (a[i] != b[i])
++            return (int)a[i] - (int)b[i];
++    }
++    return 0;
++}
++
++__attribute__((weak)) void *memmove(void *dst, const void *src, size_t n)
++{
++    unsigned char *d = (unsigned char *)dst;
++    const unsigned char *s = (const unsigned char *)src;
++    if (d == s || n == 0)
++        return dst;
++    if (d < s) {
++        for (size_t i = 0; i < n; ++i)
++            d[i] = s[i];
++    } else {
++        for (size_t i = n; i > 0; --i)
++            d[i - 1] = s[i - 1];
++    }
++    return dst;
++}
++
++static inline const void *ops_slot_fn(unsigned int byte_off)
++{
++    const unsigned char *base = (const unsigned char *)g_rt.ops_table;
++    if (!base)
++        return NULL;
++    return *(const void *const *)(base + byte_off);
++}
++
++static inline void *pa_to_hyp_va(__u64 pa)
++{
++    return (void *)(uintptr_t)((__s64)pa - g_rt.physvirt_offset);
++}
++
++static __u32 call_ops_smp_id(void)
++{
++    typedef int (*fn_t)(void);
++    fn_t fn = (fn_t)ops_slot_fn(RURIHV_OPS_OFF_HYP_SMP_PROCESSOR_ID);
++    int id = fn ? fn() : 0;
++    return id >= 0 ? (__u32)id : 0U;
++}
++
++static void *call_ops_hyp_alloc(size_t bytes)
++{
++    typedef void *(*fn_t)(size_t);
++    fn_t fn = (fn_t)ops_slot_fn(RURIHV_OPS_OFF_HYP_ALLOC);
++    return fn ? fn(bytes) : NULL;
++}
++
++static void call_ops_hyp_free(void *addr)
++{
++    typedef void (*fn_t)(void *);
++    fn_t fn = (fn_t)ops_slot_fn(RURIHV_OPS_OFF_HYP_FREE);
++    if (fn && addr)
++        fn(addr);
++}
++
++static void *call_ops_fixmap_map(__u64 phys)
++{
++    typedef void *(*fn_t)(__u64);
++    fn_t fn = (fn_t)ops_slot_fn(RURIHV_OPS_OFF_FIXMAP_MAP);
++    return fn ? fn(phys) : NULL;
++}
++
++static void call_ops_fixmap_unmap(void)
++{
++    typedef void (*fn_t)(void);
++    fn_t fn = (fn_t)ops_slot_fn(RURIHV_OPS_OFF_FIXMAP_UNMAP);
++    if (fn)
++        fn();
++}
++
++static void call_ops_flush_dcache(void *addr, size_t size)
++{
++    typedef void (*fn_t)(void *, size_t);
++    fn_t fn = (fn_t)ops_slot_fn(RURIHV_OPS_OFF_FLUSH_DCACHE_TO_POC);
++    if (fn)
++        fn(addr, size);
++}
++
++#ifdef MODULE
++static void call_ops_update_hfgwtr(__u64 set_mask, __u64 clear_mask)
++{
++    typedef void (*fn_t)(__u64, __u64);
++    fn_t fn = (fn_t)ops_slot_fn(RURIHV_OPS_OFF_UPDATE_HFGWTR_EL2);
++    if (fn)
++        fn(set_mask, clear_mask);
++}
++#endif
++
++static int call_ops_pin_shared(void *from, size_t bytes)
++{
++    typedef int (*pin_fn_t)(void *, void *);
++    typedef int (*share_fn_t)(__u64);
++    pin_fn_t pin_fn = (pin_fn_t)ops_slot_fn(RURIHV_OPS_OFF_PIN_SHARED_MEM);
++    int rc;
++
++    if (!pin_fn || !from || bytes == 0)
++        return -38;
++
++    rc = pin_fn(from, (unsigned char *)from + bytes);
++    if (rc == -1) {
++        share_fn_t share_fn = (share_fn_t)ops_slot_fn(RURIHV_OPS_OFF_HOST_SHARE_HYP);
++        if (share_fn) {
++            __u64 base_pa = (__u64)((__s64)(uintptr_t)from + g_rt.physvirt_offset);
++            __u64 base_pfn = base_pa >> 12;
++            size_t nr_pages = (bytes + 4095U) >> 12;
++            size_t i;
++            for (i = 0; i < nr_pages; ++i) {
++                int s_rc = share_fn(base_pfn + (__u64)i);
++                if (s_rc != 0)
++                    return s_rc;
++            }
++            rc = pin_fn(from, (unsigned char *)from + bytes);
++        }
++    }
++    return rc;
++}
++
++static void call_ops_unpin_shared(void *from, size_t bytes)
++{
++    typedef void (*fn_t)(void *, void *);
++    fn_t fn = (fn_t)ops_slot_fn(RURIHV_OPS_OFF_UNPIN_SHARED_MEM);
++    if (fn && from && bytes > 0)
++        fn(from, (unsigned char *)from + bytes);
++}
++
++static bool core_read_phys(__u64 pa, __u8 *dst, size_t len)
++{
++    size_t done = 0;
++
++    while (done < len) {
++        __u64 cur_pa = pa + (__u64)done;
++        size_t page_rem = (size_t)(0x1000ULL - (cur_pa & 0xFFFULL));
++        size_t step = (len - done) < page_rem ? (len - done) : page_rem;
++        __u8 *mapped = (__u8 *)call_ops_fixmap_map(cur_pa & ~0xFFFULL);
++        if (!mapped)
++            return false;
++        for (size_t i = 0; i < step; ++i)
++            dst[done + i] = mapped[(cur_pa & 0xFFFULL) + i];
++        call_ops_fixmap_unmap();
++        done += step;
++    }
++    return true;
++}
++
++static bool core_write_phys(__u64 pa, const __u8 *src, size_t len)
++{
++    size_t done = 0;
++
++    while (done < len) {
++        __u64 cur_pa = pa + (__u64)done;
++        size_t page_rem = (size_t)(0x1000ULL - (cur_pa & 0xFFFULL));
++        size_t step = (len - done) < page_rem ? (len - done) : page_rem;
++        __u8 *mapped = (__u8 *)call_ops_fixmap_map(cur_pa & ~0xFFFULL);
++        if (!mapped)
++            return false;
++        for (size_t i = 0; i < step; ++i)
++            mapped[(cur_pa & 0xFFFULL) + i] = src[done + i];
++        call_ops_flush_dcache(mapped + (cur_pa & 0xFFFULL), step);
++        call_ops_fixmap_unmap();
++        done += step;
++    }
++    return true;
++}
++
++static bool core_kva_to_pa(__u64 kva, __u64 *out_pa)
++{
++    __u64 kimg_start;
++    __u64 kimg_end;
++
++    if (!out_pa)
++        return false;
++
++    if ((kva >> 55) & 1ULL)
++        kva |= (0xFFULL << 56);
++
++    kimg_start = g_rt.kimage_start_kva != 0ULL ? g_rt.kimage_start_kva : RURIHV_KIMAGE_BASE;
++    kimg_end = g_rt.kimage_end_kva != 0ULL ? g_rt.kimage_end_kva : (RURIHV_KIMAGE_BASE + RURIHV_KIMAGE_SIZE);
++
++    if (kva >= kimg_start && kva < kimg_end) {
++        if (g_rt.kimage_voffset == 0)
++            return false;
++        *out_pa = kva - g_rt.kimage_voffset;
++        return true;
++    }
++    if (g_rt.page_offset != 0 && kva >= g_rt.page_offset && kva < 0xffffffc000000000ULL) {
++        *out_pa = (__u64)((__s64)(kva - g_rt.page_offset) + g_rt.memstart_addr);
++        return true;
++    }
++    return false;
++}
++
++static bool core_read_kva(__u64 kva, __u8 *dst, size_t len)
++{
++    size_t done = 0;
++    while (done < len) {
++        __u64 cur_kva = kva + (__u64)done;
++        __u64 pa = 0;
++        size_t page_rem = (size_t)(0x1000ULL - (cur_kva & 0xFFFULL));
++        size_t step = (len - done) < page_rem ? (len - done) : page_rem;
++        if (!core_kva_to_pa(cur_kva, &pa))
++            return false;
++        if (!core_read_phys(pa, dst + done, step))
++            return false;
++        done += step;
++    }
++    return true;
++}
++
++static bool core_alloc_s2_pages(__u32 count, __u64 **out_va, __u64 *out_pa)
++{
++    size_t bytes = (size_t)count * 4096U;
++    __u64 *va;
++    if (!out_va || !out_pa || count == 0U)
++        return false;
++
++    if (g_rt.s2_pool_hyp && g_rt.s2_pool_pages > 0U) {
++        __u32 align = count > 1U ? count : 1U;
++        __u32 idx = (g_rt.s2_pool_used + (align - 1U)) & ~(align - 1U);
++        if (idx + count <= g_rt.s2_pool_pages) {
++            __u64 pa = g_rt.s2_pool_pa + (__u64)idx * 4096ULL;
++            va = (__u64 *)(void *)(g_rt.s2_pool_hyp + (size_t)idx * 4096U);
++            g_rt.s2_pool_used = idx + count;
++            if (g_rt.cfg_hyp)
++                g_rt.cfg_hyp->s2_pool_used_out = g_rt.s2_pool_used;
++            memset(va, 0, bytes);
++            *out_va = va;
++            *out_pa = pa;
++            return true;
++        }
++        return false;
++    }
++
++    va = (__u64 *)call_ops_hyp_alloc(bytes);
++    if (!va)
++        return false;
++    memset(va, 0, bytes);
++    *out_va = va;
++    *out_pa = (__u64)((__s64)(uintptr_t)va + g_rt.physvirt_offset);
++    return true;
++}
++
++#if defined(__aarch64__)
++static inline __u64 read_esr_el2(void)
++{
++    __u64 val;
++    __asm__ volatile("mrs %0, esr_el2" : "=r"(val));
++    return val;
++}
++
++static inline __u64 read_far_el2(void)
++{
++    __u64 val;
++    __asm__ volatile("mrs %0, far_el2" : "=r"(val));
++    return val;
++}
++
++static inline __u64 read_sp_el1(void)
++{
++    __u64 val;
++    __asm__ volatile("mrs %0, sp_el1" : "=r"(val));
++    return val;
++}
++
++static inline __u64 read_vttbr_el2(void)
++{
++    __u64 val;
++    __asm__ volatile("mrs %0, vttbr_el2" : "=r"(val));
++    return val;
++}
++
++static inline __u64 read_vtcr_el2(void)
++{
++    __u64 val;
++    __asm__ volatile("mrs %0, vtcr_el2" : "=r"(val));
++    return val;
++}
++
++static inline __u64 read_cntpct_el0(void)
++{
++    __u64 val;
++    __asm__ volatile("isb\nmrs %0, cntpct_el0" : "=r"(val));
++    return val;
++}
++
++static inline void wake_parked_cores(void)
++{
++    __asm__ volatile("dsb ish\nsev" ::: "memory");
++}
++
++static inline void flush_icache_all_is(void)
++{
++    __asm__ volatile("ic ialluis\ndsb ish\nisb" ::: "memory");
++}
++
++static inline void sync_host_regs_from_hw(struct user_pt_regs *regs)
++{
++    __u64 elr;
++    __u64 spsr;
++    __u64 sp0;
++    __asm__ volatile(
++        "mrs %0, elr_el2\n"
++        "mrs %1, spsr_el2\n"
++        "mrs %2, sp_el0"
++        : "=r"(elr), "=r"(spsr), "=r"(sp0));
++    regs->pc = elr;
++    regs->pstate = spsr;
++    regs->sp = sp0;
++}
++
++static inline void sync_host_regs_to_hw(const struct user_pt_regs *regs)
++{
++    __asm__ volatile(
++        "msr elr_el2, %0\n"
++        "msr spsr_el2, %1\n"
++        "msr sp_el0, %2\n"
++        "isb"
++        :: "r"(regs->pc), "r"(regs->pstate), "r"(regs->sp)
++        : "memory");
++}
++
++static void reflect_sync_exception_to_el1(struct user_pt_regs *regs, __u64 esr)
++{
++    bool from_el1 = ((regs->pstate & 0x10ULL) == 0ULL) &&
++                    (((regs->pstate & 0xFULL) == 0x4ULL) ||
++                     ((regs->pstate & 0xFULL) == 0x5ULL));
++    __u32 ec = (__u32)((esr >> 26) & 0x3FULL);
++    __u32 el1_ec = ec;
++    __u64 esr_el1;
++    __u64 vec_off;
++    __u64 hcr_el2;
++    __u64 vbar_el1;
++    __u64 sctlr_el1;
++    __u64 pfr1_el1;
++    __u64 new_pstate;
++    bool need_far;
++
++    if (from_el1 &&
++        (ec == 0x20U || ec == 0x24U || ec == 0x30U || ec == 0x32U || ec == 0x34U))
++        el1_ec = ec | 1U;
++
++    esr_el1 = (esr & ~(0x3FULL << 26)) | ((__u64)el1_ec << 26);
++    need_far = (el1_ec == 0x20U || el1_ec == 0x21U || el1_ec == 0x22U ||
++                el1_ec == 0x24U || el1_ec == 0x25U || el1_ec == 0x34U || el1_ec == 0x35U);
++
++    __asm__ volatile("mrs %0, hcr_el2" : "=r"(hcr_el2));
++    if ((hcr_el2 & (1ULL << 34)) != 0ULL) {
++        __asm__ volatile("msr s3_5_c4_c0_1, %0" :: "r"(regs->pc));
++        __asm__ volatile("msr s3_5_c4_c0_0, %0" :: "r"(regs->pstate));
++        __asm__ volatile("msr s3_5_c5_c2_0, %0" :: "r"(esr_el1));
++        if (need_far) {
++            __u64 far_val = read_far_el2();
++            __asm__ volatile("msr s3_5_c6_c0_0, %0" :: "r"(far_val));
++        }
++        __asm__ volatile("mrs %0, s3_5_c12_c0_0" : "=r"(vbar_el1));
++        __asm__ volatile("mrs %0, s3_5_c1_c0_0" : "=r"(sctlr_el1));
++    } else {
++        __asm__ volatile("msr elr_el1, %0" :: "r"(regs->pc));
++        __asm__ volatile("msr spsr_el1, %0" :: "r"(regs->pstate));
++        __asm__ volatile("msr esr_el1, %0" :: "r"(esr_el1));
++        if (need_far) {
++            __u64 far_val = read_far_el2();
++            __asm__ volatile("msr far_el1, %0" :: "r"(far_val));
++        }
++        __asm__ volatile("mrs %0, vbar_el1" : "=r"(vbar_el1));
++        __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr_el1));
++    }
++    __asm__ volatile("mrs %0, id_aa64pfr1_el1" : "=r"(pfr1_el1));
++
++    if (from_el1)
++        vec_off = ((regs->pstate & 0x1ULL) != 0ULL) ? 0x200ULL : 0x000ULL;
++    else
++        vec_off = ((regs->pstate & 0x10ULL) == 0ULL) ? 0x400ULL : 0x600ULL;
++
++    new_pstate = (regs->pstate & (0xF0000000ULL | (1ULL << 24) | (1ULL << 22))) | 0x3C5ULL;
++    if ((sctlr_el1 & (1ULL << 23)) == 0ULL)
++        new_pstate |= (1ULL << 22);
++    if ((sctlr_el1 & (1ULL << 44)) != 0ULL)
++        new_pstate |= (1ULL << 12);
++    if (((pfr1_el1 >> 8) & 0xFULL) >= 2ULL)
++        new_pstate |= (1ULL << 25);
++
++    regs->pc = vbar_el1 + vec_off;
++    regs->pstate = new_pstate;
++    __asm__ volatile("isb" ::: "memory");
++}
++#else
++static inline __u64 read_esr_el2(void) { return 0; }
++static inline __u64 read_far_el2(void) { return 0; }
++static inline __u64 read_sp_el1(void) { return 0; }
++static inline __u64 read_vttbr_el2(void) { return 0; }
++static inline __u64 read_vtcr_el2(void) { return 0; }
++static inline __u64 read_cntpct_el0(void) { return 0; }
++static inline void wake_parked_cores(void) {}
++static inline void flush_icache_all_is(void) {}
++static inline void sync_host_regs_from_hw(struct user_pt_regs *regs) { (void)regs; }
++static inline void sync_host_regs_to_hw(const struct user_pt_regs *regs) { (void)regs; }
++static inline void reflect_sync_exception_to_el1(struct user_pt_regs *regs, __u64 esr)
++{
++    (void)regs;
++    (void)esr;
++}
++#endif
++
++static inline __u64 current_el0_thread_id(void)
++{
++    __u64 sp = read_sp_el1();
++    return (sp != 0ULL) ? ((sp - 1ULL) & ~0x3FFFULL) : 1ULL;
++}
++
++#if !defined(MODULE) && defined(__aarch64__)
++extern void rurihv_read_hyp_entry_t0(__u64 *out_pct, __u64 *out_cyc);
++extern void rurihv_arm_hyp_exit_t0(__u64 pct0, __u64 cyc0);
++extern void rurihv_reset_hyp_cntvoff_state(void);
++extern void rurihv_set_cpu_pmu_armed(bool armed);
++extern void rurihv_bind_target_cntvoff_ptr(__u64 *ptr);
++extern __u64 rurihv_hyp_mod_alloc_va(__u64 nr_pages);
++extern int rurihv_hyp_mod_map_page(__u64 pfn, __u64 hyp_va, __u32 prot_kind);
++extern int rurihv_hyp_mod_unmap_page(__u64 pfn, __u64 hyp_va);
++#else
++static inline void rurihv_read_hyp_entry_t0(__u64 *out_pct, __u64 *out_cyc)
++{
++    if (out_pct)
++        *out_pct = read_cntpct_el0();
++    if (out_cyc)
++        *out_cyc = 0ULL;
++}
++static inline void rurihv_arm_hyp_exit_t0(__u64 pct0, __u64 cyc0)
++{
++    (void)pct0;
++    (void)cyc0;
++}
++static inline void rurihv_reset_hyp_cntvoff_state(void) {}
++static inline void rurihv_set_cpu_pmu_armed(bool armed) { (void)armed; }
++static inline void rurihv_bind_target_cntvoff_ptr(__u64 *ptr) { (void)ptr; }
++static inline __u64 rurihv_hyp_mod_alloc_va(__u64 nr_pages)
++{
++#if defined(MODULE) && defined(__KERNEL__)
++    const struct pkvm_module_ops *ops = (const struct pkvm_module_ops *)g_rt.ops_table;
++    if (ops && ops->alloc_module_va)
++        return (__u64)(uintptr_t)ops->alloc_module_va(nr_pages);
++#else
++    (void)nr_pages;
++#endif
++    return 0ULL;
++}
++static inline int rurihv_hyp_mod_map_page(__u64 pfn, __u64 hyp_va, __u32 prot_kind)
++{
++#if defined(MODULE) && defined(__KERNEL__)
++    const struct pkvm_module_ops *ops = (const struct pkvm_module_ops *)g_rt.ops_table;
++    enum kvm_pgtable_prot prot = (prot_kind == 0U)
++        ? PAGE_HYP_EXEC
++        : ((prot_kind == 1U) ? PAGE_HYP_RO : PAGE_HYP);
++    if (ops && ops->map_module_pages)
++        return ops->map_module_pages(pfn, (void *)(uintptr_t)hyp_va, 1ULL, prot, false);
++#else
++    (void)pfn;
++    (void)hyp_va;
++    (void)prot_kind;
++#endif
++    return -38;
++}
++static inline int rurihv_hyp_mod_unmap_page(__u64 pfn, __u64 hyp_va)
++{
++#if defined(MODULE) && defined(__KERNEL__)
++    const struct pkvm_module_ops *ops = (const struct pkvm_module_ops *)g_rt.ops_table;
++    if (ops && ops->unmap_module_pages) {
++        int ret = ops->unmap_module_pages(pfn, (void *)(uintptr_t)hyp_va, 1ULL);
++        if (!ret && ops->hyp_donate_host)
++            ret = ops->hyp_donate_host(pfn, 1ULL);
++        return ret;
++    }
++#else
++    (void)pfn;
++    (void)hyp_va;
++#endif
++    return -38;
++}
++#endif
++
++struct rurihv_trap_stamp {
++    __u64 pct;
++    __u64 cyc;
++};
++
++static struct rurihv_trap_stamp g_cur_trap_in[16];
++
++struct rurihv_el2_mod_slot {
++    bool active;
++    __u32 mod_id;
++    __u64 alloc_hyp_va;
++    __u32 alloc_va_pages;
++    __u64 hyp_va;
++    __u32 nr_pages;
++    __u32 exec_pages;
++    __u64 init_hyp_va;
++    __u64 exit_hyp_va;
++    rurihv_el2_trap_hook_t trap_hook;
++    rurihv_el2_s2_perm_hook_t s2_perm_hook;
++    rurihv_el2_resolve_ipa_hook_t resolve_ipa_hook;
++    rurihv_el2_host_s2_sync_hook_t host_s2_sync_hook;
++    rurihv_el2_ctx_switch_hook_t ctx_switch_hook;
++    rurihv_el2_cpu_sync_hook_t cpu_sync_hook;
++    rurihv_el2_call_hook_t call_hook;
++    struct rurihv_el2_mod_api api;
++};
++
++static struct rurihv_el2_mod_slot g_el2_mods[RURIHV_MAX_EL2_MODS];
++static __u32 g_active_trap_hook_mask;
++static __u32 g_active_s2_perm_mask;
++static __u32 g_active_ctx_hook_mask;
++static __u32 g_next_el2_mod_id = 1U;
++
++static int find_el2_mod_slot_by_id(__u32 mod_id)
++{
++    if (mod_id == 0U)
++        return -1;
++    for (__u32 i = 0; i < RURIHV_MAX_EL2_MODS; ++i) {
++        if (g_el2_mods[i].active && g_el2_mods[i].mod_id == mod_id)
++            return (int)i;
++    }
++    return -1;
++}
++
++static __u32 slot_hook_flags(const struct rurihv_el2_mod_slot *slot)
++{
++    __u32 flags = 0U;
++    if (!slot || !slot->active)
++        return 0U;
++    if (slot->trap_hook)
++        flags |= RURIHV_MOD_HOOK_TRAP;
++    if (slot->s2_perm_hook || slot->resolve_ipa_hook || slot->host_s2_sync_hook)
++        flags |= RURIHV_MOD_HOOK_S2_PERM;
++    if (slot->ctx_switch_hook || slot->cpu_sync_hook)
++        flags |= RURIHV_MOD_HOOK_CTX_SW;
++    if (slot->call_hook)
++        flags |= RURIHV_MOD_HOOK_CALL;
++    return flags;
++}
++
++static bool is_valid_mod_bti_target(const struct rurihv_el2_mod_slot *slot, __u64 fn_va)
++{
++    __u64 exec_end;
++    __u32 insn;
++
++    if (!slot || (fn_va & 3ULL) != 0ULL)
++        return false;
++    exec_end = slot->hyp_va + (__u64)slot->exec_pages * 4096ULL;
++    if (fn_va < slot->hyp_va || fn_va + 4ULL > exec_end)
++        return false;
++#if defined(__aarch64__)
++    insn = *(const __u32 *)(uintptr_t)fn_va;
++    return (insn == 0xd503245fU || insn == 0xd50324dfU ||
++            insn == 0xd503233fU || insn == 0xd503237fU ||
++            insn == 0xd503231fU || insn == 0xd503239fU ||
++            insn == 0xd50323bfU);
++#else
++    (void)insn;
++    return true;
++#endif
++}
++
++static int api_register_trap_hook(__u32 mod_id, rurihv_el2_trap_hook_t fn)
++{
++    int idx = find_el2_mod_slot_by_id(mod_id);
++    if (idx < 0 || !fn || !is_valid_mod_bti_target(&g_el2_mods[idx], (__u64)(uintptr_t)fn))
++        return -22;
++    g_el2_mods[idx].trap_hook = fn;
++#if defined(__aarch64__)
++    __asm__ volatile("dmb ish" ::: "memory");
++#endif
++    g_active_trap_hook_mask |= (1U << (__u32)idx);
++    return 0;
++}
++
++static void api_unregister_trap_hook(__u32 mod_id)
++{
++    int idx = find_el2_mod_slot_by_id(mod_id);
++    if (idx < 0)
++        return;
++    g_active_trap_hook_mask &= ~(1U << (__u32)idx);
++#if defined(__aarch64__)
++    __asm__ volatile("dmb ish" ::: "memory");
++#endif
++    g_el2_mods[idx].trap_hook = NULL;
++}
++
++static int api_register_s2_perm_hook(__u32 mod_id,
++                                     rurihv_el2_s2_perm_hook_t perm_fn,
++                                     rurihv_el2_resolve_ipa_hook_t resolve_ipa_fn,
++                                     rurihv_el2_host_s2_sync_hook_t host_sync_fn)
++{
++    int idx = find_el2_mod_slot_by_id(mod_id);
++    if (idx < 0 || !perm_fn)
++        return -22;
++    if (!is_valid_mod_bti_target(&g_el2_mods[idx], (__u64)(uintptr_t)perm_fn))
++        return -22;
++    if (resolve_ipa_fn &&
++        !is_valid_mod_bti_target(&g_el2_mods[idx], (__u64)(uintptr_t)resolve_ipa_fn))
++        return -22;
++    if (host_sync_fn &&
++        !is_valid_mod_bti_target(&g_el2_mods[idx], (__u64)(uintptr_t)host_sync_fn))
++        return -22;
++
++    g_el2_mods[idx].s2_perm_hook = perm_fn;
++    g_el2_mods[idx].resolve_ipa_hook = resolve_ipa_fn;
++    g_el2_mods[idx].host_s2_sync_hook = host_sync_fn;
++#if defined(__aarch64__)
++    __asm__ volatile("dmb ish" ::: "memory");
++#endif
++    g_active_s2_perm_mask |= (1U << (__u32)idx);
++    return 0;
++}
++
++static void api_unregister_s2_perm_hook(__u32 mod_id)
++{
++    int idx = find_el2_mod_slot_by_id(mod_id);
++    if (idx < 0)
++        return;
++    g_active_s2_perm_mask &= ~(1U << (__u32)idx);
++#if defined(__aarch64__)
++    __asm__ volatile("dmb ish" ::: "memory");
++#endif
++    g_el2_mods[idx].s2_perm_hook = NULL;
++    g_el2_mods[idx].resolve_ipa_hook = NULL;
++    g_el2_mods[idx].host_s2_sync_hook = NULL;
++}
++
++static int api_register_ctx_switch_hook(__u32 mod_id,
++                                        rurihv_el2_ctx_switch_hook_t ctx_fn,
++                                        rurihv_el2_cpu_sync_hook_t sync_fn)
++{
++    int idx = find_el2_mod_slot_by_id(mod_id);
++    if (idx < 0 || (!ctx_fn && !sync_fn))
++        return -22;
++    if (ctx_fn && !is_valid_mod_bti_target(&g_el2_mods[idx], (__u64)(uintptr_t)ctx_fn))
++        return -22;
++    if (sync_fn && !is_valid_mod_bti_target(&g_el2_mods[idx], (__u64)(uintptr_t)sync_fn))
++        return -22;
++    g_el2_mods[idx].ctx_switch_hook = ctx_fn;
++    g_el2_mods[idx].cpu_sync_hook = sync_fn;
++#if defined(__aarch64__)
++    __asm__ volatile("dmb ish" ::: "memory");
++#endif
++    g_active_ctx_hook_mask |= (1U << (__u32)idx);
++    return 0;
++}
++
++static void api_unregister_ctx_switch_hook(__u32 mod_id)
++{
++    int idx = find_el2_mod_slot_by_id(mod_id);
++    if (idx < 0)
++        return;
++    g_active_ctx_hook_mask &= ~(1U << (__u32)idx);
++#if defined(__aarch64__)
++    __asm__ volatile("dmb ish" ::: "memory");
++#endif
++    g_el2_mods[idx].ctx_switch_hook = NULL;
++    g_el2_mods[idx].cpu_sync_hook = NULL;
++}
++
++static int api_register_call_hook(__u32 mod_id, rurihv_el2_call_hook_t fn)
++{
++    int idx = find_el2_mod_slot_by_id(mod_id);
++    if (idx < 0 || !fn || !is_valid_mod_bti_target(&g_el2_mods[idx], (__u64)(uintptr_t)fn))
++        return -22;
++    g_el2_mods[idx].call_hook = fn;
++    return 0;
++}
++
++static void api_unregister_call_hook(__u32 mod_id)
++{
++    int idx = find_el2_mod_slot_by_id(mod_id);
++    if (idx < 0)
++        return;
++    g_el2_mods[idx].call_hook = NULL;
++}
++
++static void api_get_core_env(struct rurihv_el2_core_env *out_env)
++{
++    if (!out_env)
++        return;
++    memset(out_env, 0, sizeof(*out_env));
++    out_env->init_task_kva = g_rt.init_task_kva;
++    out_env->kimage_start_kva = g_rt.kimage_start_kva;
++    out_env->kimage_end_kva = g_rt.kimage_end_kva;
++    out_env->ring_slots = g_rt.ring_slots;
++    out_env->ring_hyp_base = g_rt.ring_hyp;
++    if (g_rt.cfg_hyp) {
++        out_env->vmid0_pgd_pa = g_rt.cfg_hyp->vmid0_pgd_pa;
++        out_env->s2_ia_bits = g_rt.cfg_hyp->s2_ia_bits;
++        out_env->s2_start_level = g_rt.cfg_hyp->s2_start_level;
++        out_env->s2_xom_supported = g_rt.cfg_hyp->s2_xom_supported;
++        memcpy(out_env->session_key, g_rt.cfg_hyp->session_key, 32);
++    }
++}
++
++static bool api_kva_to_pa(__u64 kva, __u64 *out_pa)
++{
++    return core_kva_to_pa(kva, out_pa);
++}
++
++static bool api_read_phys(__u64 pa, void *dst, __u64 len)
++{
++    if (!dst && len != 0ULL)
++        return false;
++    return core_read_phys(pa, (__u8 *)dst, (size_t)len);
++}
++
++static bool api_write_phys(__u64 pa, const void *src, __u64 len)
++{
++    if (!src && len != 0ULL)
++        return false;
++    return core_write_phys(pa, (const __u8 *)src, (size_t)len);
++}
++
++static bool api_read_kva(__u64 kva, void *dst, __u64 len)
++{
++    if (!dst && len != 0ULL)
++        return false;
++    return core_read_kva(kva, (__u8 *)dst, (size_t)len);
++}
++
++static void *api_pa_to_hyp_va(__u64 pa)
++{
++    return pa_to_hyp_va(pa);
++}
++
++static bool api_alloc_s2_pages(__u32 count, __u64 **out_hyp_va, __u64 *out_pa)
++{
++    return core_alloc_s2_pages(count, out_hyp_va, out_pa);
++}
++
++static void api_reset_s2_pool(void)
++{
++    g_rt.s2_pool_used = 0U;
++    if (g_rt.cfg_hyp)
++        g_rt.cfg_hyp->s2_pool_used_out = 0U;
++}
++
++static void api_reflect_sync_to_el1(struct user_pt_regs *regs, __u64 esr_el2)
++{
++    if (regs)
++        reflect_sync_exception_to_el1(regs, esr_el2);
++}
++
++static void api_update_context_watch(__u64 target_pgd_pa, __u32 cold_uid, bool active)
++{
++    if (!g_rt.cfg_hyp)
++        return;
++    g_rt.cfg_hyp->watch_pgd_pa = target_pgd_pa;
++    g_rt.cfg_hyp->watch_cold_uid = cold_uid;
++    g_rt.cfg_hyp->watch_active = active ? 1U : 0U;
++    g_rt.cfg_hyp->watch_sync_seq++;
++}
++
++static void api_request_cpu_sync_ipi(bool enable)
++{
++    if (!g_rt.cfg_hyp)
++        return;
++    g_rt.cfg_hyp->ipi_sync_req = enable ? 2U : 1U;
++}
++
++static bool api_is_uid_in_scope(__u32 uid)
++{
++    __u32 cnt, i;
++    if (!g_rt.cfg_hyp)
++        return true;
++    cnt = g_rt.cfg_hyp->scope_uid_count;
++    if (cnt == 0U)
++        return true;
++    if (cnt > RURIHV_MAX_SCOPE_UIDS)
++        cnt = RURIHV_MAX_SCOPE_UIDS;
++    for (i = 0U; i < cnt; ++i) {
++        if (g_rt.cfg_hyp->scope_uids[i] == uid)
++            return true;
++    }
++    return false;
++}
++
++static __u32 api_smp_processor_id(void)
++{
++    return call_ops_smp_id();
++}
++
++static __u64 api_current_el0_thread_id(void)
++{
++    return current_el0_thread_id();
++}
++
++static void api_notify_parked_thread(__u64 tid)
++{
++    if (g_rt.cfg_hyp)
++        g_rt.cfg_hyp->parked_thread_id = tid;
++}
++
++static void api_wake_parked_cores(void)
++{
++    wake_parked_cores();
++}
++
++static void api_flush_icache_all_is(void)
++{
++    flush_icache_all_is();
++}
++
++static __u64 *g_bound_cntvoff_ptr;
++
++static void api_bind_target_cntvoff_ptr(__u64 *cntvoff_ptr)
++{
++    g_bound_cntvoff_ptr = cntvoff_ptr;
++    rurihv_bind_target_cntvoff_ptr(cntvoff_ptr);
++}
++
++static void api_set_cpu_pmu_armed(bool armed)
++{
++    rurihv_set_cpu_pmu_armed(armed);
++}
++
++static void api_get_trap_entry_stamp(__u64 *out_pct, __u64 *out_cyc)
++{
++    __u32 cpu = call_ops_smp_id();
++    if (cpu < 16U && g_cur_trap_in[cpu].pct != 0ULL) {
++        if (out_pct)
++            *out_pct = g_cur_trap_in[cpu].pct;
++        if (out_cyc)
++            *out_cyc = g_cur_trap_in[cpu].cyc;
++        return;
++    }
++    rurihv_read_hyp_entry_t0(out_pct, out_cyc);
++    if (out_pct && *out_pct == 0ULL)
++        *out_pct = read_cntpct_el0();
++}
++
++static void api_commit_trap_exit_stamp(__u64 pct0, __u64 cyc0)
++{
++    if (pct0 != 0ULL)
++        rurihv_arm_hyp_exit_t0(pct0, cyc0);
++}
++
++static void api_reset_cntvoff_tracker(void)
++{
++    rurihv_reset_hyp_cntvoff_state();
++}
++
++static void init_el2_mod_api(struct rurihv_el2_mod_api *api, __u32 mod_id)
++{
++    api->abi_version = RURIHV_EL2_MOD_ABI_VERSION;
++    api->mod_id = mod_id;
++    api->pkvm_ops = (const struct pkvm_module_ops *)g_rt.ops_table;
++    api->register_trap_hook = api_register_trap_hook;
++    api->unregister_trap_hook = api_unregister_trap_hook;
++    api->register_s2_perm_hook = api_register_s2_perm_hook;
++    api->unregister_s2_perm_hook = api_unregister_s2_perm_hook;
++    api->register_ctx_switch_hook = api_register_ctx_switch_hook;
++    api->unregister_ctx_switch_hook = api_unregister_ctx_switch_hook;
++    api->register_call_hook = api_register_call_hook;
++    api->unregister_call_hook = api_unregister_call_hook;
++    api->get_core_env = api_get_core_env;
++    api->kva_to_pa = api_kva_to_pa;
++    api->read_phys = api_read_phys;
++    api->write_phys = api_write_phys;
++    api->read_kva = api_read_kva;
++    api->pa_to_hyp_va = api_pa_to_hyp_va;
++    api->alloc_s2_pages = api_alloc_s2_pages;
++    api->reset_s2_pool = api_reset_s2_pool;
++    api->reflect_sync_to_el1 = api_reflect_sync_to_el1;
++    api->update_context_watch = api_update_context_watch;
++    api->request_cpu_sync_ipi = api_request_cpu_sync_ipi;
++    api->is_uid_in_scope = api_is_uid_in_scope;
++    api->smp_processor_id = api_smp_processor_id;
++    api->current_el0_thread_id = api_current_el0_thread_id;
++    api->notify_parked_thread = api_notify_parked_thread;
++    api->wake_parked_cores = api_wake_parked_cores;
++    api->flush_icache_all_is = api_flush_icache_all_is;
++    api->bind_target_cntvoff_ptr = api_bind_target_cntvoff_ptr;
++    api->set_cpu_pmu_armed = api_set_cpu_pmu_armed;
++    api->get_trap_entry_stamp = api_get_trap_entry_stamp;
++    api->commit_trap_exit_stamp = api_commit_trap_exit_stamp;
++    api->reset_cntvoff_tracker = api_reset_cntvoff_tracker;
++}
++
++/*
++ * KCFI-exempt inline-assembly indirect callers into dynamically loaded NS-EL2 `.ko` pages.
++ */
++static int call_mod_init_nokcfi(__u64 fn_va,
++                                const void *ops,
++                                const struct rurihv_el2_mod_api *api)
++{
++#if defined(__aarch64__)
++    register __u64 x0 __asm__("x0") = (__u64)(uintptr_t)ops;
++    register __u64 x1 __asm__("x1") = (__u64)(uintptr_t)api;
++    register __u64 x8 __asm__("x8") = fn_va;
++    __asm__ volatile(
++        "blr %2"
++        : "+r"(x0), "+r"(x1), "+r"(x8)
++        :
++        : "x2", "x3", "x4", "x5", "x6", "x7",
++          "x9", "x10", "x11", "x12", "x13", "x14", "x15",
++          "x16", "x17", "x30", "cc", "memory");
++    return (int)(__s32)x0;
++#else
++    typedef int (*init_fn_t)(const void *, const struct rurihv_el2_mod_api *);
++    return ((init_fn_t)(uintptr_t)fn_va)(ops, api);
++#endif
++}
++
++static void call_mod_exit_nokcfi(__u64 fn_va)
++{
++#if defined(__aarch64__)
++    register __u64 x8 __asm__("x8") = fn_va;
++    __asm__ volatile(
++        "blr %0"
++        : "+r"(x8)
++        :
++        : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
++          "x9", "x10", "x11", "x12", "x13", "x14", "x15",
++          "x16", "x17", "x30", "cc", "memory");
++#else
++    typedef void (*exit_fn_t)(void);
++    ((exit_fn_t)(uintptr_t)fn_va)();
++#endif
++}
++
++static bool call_mod_trap_hook_nokcfi(__u64 fn_va,
++                                      struct user_pt_regs *regs,
++                                      __u64 esr,
++                                      __u64 far_val)
++{
++#if defined(__aarch64__)
++    register __u64 x0 __asm__("x0") = (__u64)(uintptr_t)regs;
++    register __u64 x1 __asm__("x1") = esr;
++    register __u64 x2 __asm__("x2") = far_val;
++    register __u64 x8 __asm__("x8") = fn_va;
++    __asm__ volatile(
++        "blr %3"
++        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x8)
++        :
++        : "x3", "x4", "x5", "x6", "x7",
++          "x9", "x10", "x11", "x12", "x13", "x14", "x15",
++          "x16", "x17", "x30", "cc", "memory");
++    return (x0 & 0xFFULL) != 0ULL;
++#else
++    return ((rurihv_el2_trap_hook_t)(uintptr_t)fn_va)(regs, esr, far_val);
++#endif
++}
++
++static int call_mod_s2_perm_nokcfi(__u64 fn_va,
++                                   struct user_pt_regs *regs,
++                                   __u64 esr,
++                                   __u64 ipa)
++{
++#if defined(__aarch64__)
++    register __u64 x0 __asm__("x0") = (__u64)(uintptr_t)regs;
++    register __u64 x1 __asm__("x1") = esr;
++    register __u64 x2 __asm__("x2") = ipa;
++    register __u64 x8 __asm__("x8") = fn_va;
++    __asm__ volatile(
++        "blr %3"
++        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x8)
++        :
++        : "x3", "x4", "x5", "x6", "x7",
++          "x9", "x10", "x11", "x12", "x13", "x14", "x15",
++          "x16", "x17", "x30", "cc", "memory");
++    return (int)(__s32)x0;
++#else
++    return ((rurihv_el2_s2_perm_hook_t)(uintptr_t)fn_va)(regs, esr, ipa);
++#endif
++}
++
++static bool call_mod_resolve_ipa_nokcfi(__u64 fn_va, __u64 far_el2, __u64 *out_ipa)
++{
++#if defined(__aarch64__)
++    register __u64 x0 __asm__("x0") = far_el2;
++    register __u64 x1 __asm__("x1") = (__u64)(uintptr_t)out_ipa;
++    register __u64 x8 __asm__("x8") = fn_va;
++    __asm__ volatile(
++        "blr %2"
++        : "+r"(x0), "+r"(x1), "+r"(x8)
++        :
++        : "x2", "x3", "x4", "x5", "x6", "x7",
++          "x9", "x10", "x11", "x12", "x13", "x14", "x15",
++          "x16", "x17", "x30", "cc", "memory");
++    return (x0 & 0xFFULL) != 0ULL;
++#else
++    return ((rurihv_el2_resolve_ipa_hook_t)(uintptr_t)fn_va)(far_el2, out_ipa);
++#endif
++}
++
++static void call_mod_host_s2_sync_nokcfi(__u64 fn_va, __u64 ipa)
++{
++#if defined(__aarch64__)
++    register __u64 x0 __asm__("x0") = ipa;
++    register __u64 x8 __asm__("x8") = fn_va;
++    __asm__ volatile(
++        "blr %1"
++        : "+r"(x0), "+r"(x8)
++        :
++        : "x1", "x2", "x3", "x4", "x5", "x6", "x7",
++          "x9", "x10", "x11", "x12", "x13", "x14", "x15",
++          "x16", "x17", "x30", "cc", "memory");
++#else
++    ((rurihv_el2_host_s2_sync_hook_t)(uintptr_t)fn_va)(ipa);
++#endif
++}
++
++static void call_mod_ctx_switch_nokcfi(__u64 fn_va,
++                                       __u32 cpu,
++                                       __u64 next_pgd,
++                                       __u64 next_tid,
++                                       __u32 next_uid,
++                                       __u32 next_tgid,
++                                       __u64 *out_bound)
++{
++#if defined(__aarch64__)
++    register __u64 x0 __asm__("x0") = (__u64)cpu;
++    register __u64 x1 __asm__("x1") = next_pgd;
++    register __u64 x2 __asm__("x2") = next_tid;
++    register __u64 x3 __asm__("x3") = (__u64)next_uid;
++    register __u64 x4 __asm__("x4") = (__u64)next_tgid;
++    register __u64 x5 __asm__("x5") = (__u64)(uintptr_t)out_bound;
++    register __u64 x8 __asm__("x8") = fn_va;
++    __asm__ volatile(
++        "blr %6"
++        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x8)
++        :
++        : "x6", "x7", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
++          "x16", "x17", "x30", "cc", "memory");
++#else
++    ((rurihv_el2_ctx_switch_hook_t)(uintptr_t)fn_va)(
++        cpu, next_pgd, next_tid, next_uid, next_tgid, out_bound);
++#endif
++}
++
++static void call_mod_cpu_sync_nokcfi(__u64 fn_va,
++                                     __u32 cpu,
++                                     __u64 cur_tid,
++                                     bool enable,
++                                     __u32 target_hint)
++{
++#if defined(__aarch64__)
++    register __u64 x0 __asm__("x0") = (__u64)cpu;
++    register __u64 x1 __asm__("x1") = cur_tid;
++    register __u64 x2 __asm__("x2") = enable ? 1ULL : 0ULL;
++    register __u64 x3 __asm__("x3") = (__u64)target_hint;
++    register __u64 x8 __asm__("x8") = fn_va;
++    __asm__ volatile(
++        "blr %4"
++        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x8)
++        :
++        : "x4", "x5", "x6", "x7", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
++          "x16", "x17", "x30", "cc", "memory");
++#else
++    ((rurihv_el2_cpu_sync_hook_t)(uintptr_t)fn_va)(cpu, cur_tid, enable, target_hint);
++#endif
++}
++
++static __s64 call_mod_call_hook_nokcfi(__u64 fn_va,
++                                       __u32 cmd,
++                                       const __u64 args[4],
++                                       __u64 out_res[2],
++                                       __u8 *aux_buf,
++                                       __u32 aux_len)
++{
++#if defined(__aarch64__)
++    register __u64 x0 __asm__("x0") = (__u64)cmd;
++    register __u64 x1 __asm__("x1") = (__u64)(uintptr_t)args;
++    register __u64 x2 __asm__("x2") = (__u64)(uintptr_t)out_res;
++    register __u64 x3 __asm__("x3") = (__u64)(uintptr_t)aux_buf;
++    register __u64 x4 __asm__("x4") = (__u64)aux_len;
++    register __u64 x8 __asm__("x8") = fn_va;
++    __asm__ volatile(
++        "blr %5"
++        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x8)
++        :
++        : "x5", "x6", "x7", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
++          "x16", "x17", "x30", "cc", "memory");
++    return (__s64)x0;
++#else
++    return ((rurihv_el2_call_hook_t)(uintptr_t)fn_va)(cmd, args, out_res, aux_buf, aux_len);
++#endif
++}
++
++static inline void capture_cpu_trap_stamp(__u32 cpu)
++{
++    if (cpu < 16U) {
++        __u64 pct = 0ULL;
++        __u64 cyc = 0ULL;
++        rurihv_read_hyp_entry_t0(&pct, &cyc);
++        if (pct == 0ULL)
++            pct = read_cntpct_el0();
++        g_cur_trap_in[cpu].pct = pct;
++        g_cur_trap_in[cpu].cyc = cyc;
++    }
++}
++
++static inline void clear_cpu_trap_stamp(__u32 cpu)
++{
++    if (cpu < 16U) {
++        g_cur_trap_in[cpu].pct = 0ULL;
++        g_cur_trap_in[cpu].cyc = 0ULL;
++    }
++}
++
++int rurihv_el2_perm_fault_handler(struct user_pt_regs *regs, __u64 esr, __u64 ipa)
++{
++    __u32 mask = g_active_s2_perm_mask;
++    __u32 cpu;
++
++    if (!g_rt.initialized || mask == 0U)
++        return -1;
++
++    cpu = call_ops_smp_id();
++    capture_cpu_trap_stamp(cpu);
++    sync_host_regs_from_hw(regs);
++
++    for (__u32 i = 0U; i < RURIHV_MAX_EL2_MODS && mask != 0U; ++i) {
++        if ((mask & (1U << i)) != 0U) {
++            mask &= ~(1U << i);
++            if (g_el2_mods[i].active && g_el2_mods[i].s2_perm_hook) {
++                int rc = call_mod_s2_perm_nokcfi(
++                    (__u64)(uintptr_t)g_el2_mods[i].s2_perm_hook, regs, esr, ipa);
++                if (rc == 0) {
++                    clear_cpu_trap_stamp(cpu);
++                    sync_host_regs_to_hw(regs);
++                    return 0;
++                }
++            }
++        }
++    }
++
++    clear_cpu_trap_stamp(cpu);
++    return -1;
++}
++
++bool rurihv_el2_resolve_user_fault_ipa(__u64 far_el2, __u64 *out_ipa)
++{
++    __u32 mask = g_active_s2_perm_mask;
++    if (!g_rt.initialized || !out_ipa || mask == 0U)
++        return false;
++
++    for (__u32 i = 0U; i < RURIHV_MAX_EL2_MODS && mask != 0U; ++i) {
++        if ((mask & (1U << i)) != 0U) {
++            mask &= ~(1U << i);
++            if (g_el2_mods[i].active && g_el2_mods[i].resolve_ipa_hook) {
++                if (call_mod_resolve_ipa_nokcfi(
++                        (__u64)(uintptr_t)g_el2_mods[i].resolve_ipa_hook,
++                        far_el2,
++                        out_ipa))
++                    return true;
++            }
++        }
++    }
++    return false;
++}
++
++void rurihv_el2_on_host_s2_fault(__u64 ipa)
++{
++    __u32 mask = g_active_s2_perm_mask;
++    if (!g_rt.initialized || mask == 0U)
++        return;
++
++    for (__u32 i = 0U; i < RURIHV_MAX_EL2_MODS && mask != 0U; ++i) {
++        if ((mask & (1U << i)) != 0U) {
++            mask &= ~(1U << i);
++            if (g_el2_mods[i].active && g_el2_mods[i].host_s2_sync_hook) {
++                call_mod_host_s2_sync_nokcfi(
++                    (__u64)(uintptr_t)g_el2_mods[i].host_s2_sync_hook, ipa);
++            }
++        }
++    }
++}
++
++bool rurihv_el2_default_trap_handler(struct user_pt_regs *regs)
++{
++    __u32 mask = g_active_trap_hook_mask;
++    __u32 cpu;
++    __u64 esr;
++    __u64 far_val;
++
++    if (!g_rt.initialized || mask == 0U)
++        return false;
++
++    cpu = call_ops_smp_id();
++    capture_cpu_trap_stamp(cpu);
++    sync_host_regs_from_hw(regs);
++    esr = read_esr_el2();
++    far_val = read_far_el2();
++
++    for (__u32 i = 0U; i < RURIHV_MAX_EL2_MODS && mask != 0U; ++i) {
++        if ((mask & (1U << i)) != 0U) {
++            mask &= ~(1U << i);
++            if (g_el2_mods[i].active && g_el2_mods[i].trap_hook) {
++                if (call_mod_trap_hook_nokcfi(
++                        (__u64)(uintptr_t)g_el2_mods[i].trap_hook,
++                        regs,
++                        esr,
++                        far_val)) {
++                    clear_cpu_trap_stamp(cpu);
++                    sync_host_regs_to_hw(regs);
++                    return true;
++                }
++            }
++        }
++    }
++
++    clear_cpu_trap_stamp(cpu);
++    return false;
++}
++
++static __s64 bootstrap_shared_memory(__u64 cfg_pa, __s64 physvirt_offset, __u64 ops_hyp_va)
++{
++    struct rurihv_shared_cfg *cfg;
++    int rc;
++
++    if (!g_rt.ops_table) {
++        if (ops_hyp_va == 0ULL)
++            return -38;
++        rc = rurihv_el2_module_init((const struct pkvm_module_ops *)(uintptr_t)ops_hyp_va);
++        if (rc != 0)
++            return rc;
++    }
++
++    if (g_rt.initialized && g_rt.cfg_hyp)
++        return 0;
++
++#if defined(__aarch64__)
++    if (physvirt_offset == 0) {
++        void *probe = call_ops_hyp_alloc(16U);
++        if (!probe)
++            return -12;
++        {
++            __u64 par = 1ULL;
++            __u64 v = (__u64)(uintptr_t)probe;
++            __asm__ volatile(
++                "at s1e2r, %1\n"
++                "isb\n"
++                "mrs %0, par_el1"
++                : "=r"(par)
++                : "r"(v)
++                : "memory");
++            call_ops_hyp_free(probe);
++            if ((par & 1ULL) != 0ULL)
++                return -14;
++            physvirt_offset = (__s64)((par & 0x0000FFFFFFFFF000ULL) | (v & 0xFFFULL)) - (__s64)v;
++        }
++    }
++#endif
++
++    g_rt.physvirt_offset = physvirt_offset;
++    cfg = (struct rurihv_shared_cfg *)pa_to_hyp_va(cfg_pa);
++    rc = call_ops_pin_shared(cfg, 4096U);
++    if (rc != 0)
++        return rc;
++
++    if (cfg->magic != RURIHV_CFG_MAGIC) {
++        call_ops_unpin_shared(cfg, 4096U);
++        return -22;
++    }
++
++    g_rt.cfg_hyp = cfg;
++    g_rt.kimage_voffset = cfg->kimage_voffset;
++    g_rt.memstart_addr = cfg->memstart_addr;
++    g_rt.page_offset = cfg->page_offset;
++    g_rt.init_task_kva = cfg->init_task_kva;
++    g_rt.kimage_start_kva = cfg->kimage_start_kva;
++    g_rt.kimage_end_kva = cfg->kimage_end_kva;
++    g_rt.ring_slots = cfg->ring_slots;
++    g_rt.ring_bytes = cfg->ring_bytes;
++    g_rt.ring_hyp = (__u8 *)pa_to_hyp_va(cfg->ring_pa);
++    g_rt.aux_hyp = (__u8 *)pa_to_hyp_va(cfg->aux_buf_pa);
++    g_rt.s2_pool_pa = cfg->s2_pool_pa;
++    g_rt.s2_pool_pages = cfg->s2_pool_pages;
++    g_rt.s2_pool_used = 0U;
++    g_rt.s2_pool_hyp = (cfg->s2_pool_pa != 0 && cfg->s2_pool_pages > 0U)
++        ? (__u8 *)pa_to_hyp_va(cfg->s2_pool_pa)
++        : NULL;
++
++    rc = call_ops_pin_shared(g_rt.ring_hyp, (size_t)g_rt.ring_bytes);
++    if (rc != 0)
++        return rc;
++    rc = call_ops_pin_shared(g_rt.aux_hyp, 4096U);
++    if (rc != 0)
++        return rc;
++    if (g_rt.s2_pool_hyp) {
++        rc = call_ops_pin_shared(g_rt.s2_pool_hyp, (size_t)g_rt.s2_pool_pages * 4096U);
++        if (rc != 0)
++            return rc;
++    }
++
++    if (cfg->vmid0_pgd_pa == 0ULL) {
++        __u64 vttbr = read_vttbr_el2();
++        __u64 vtcr = read_vtcr_el2();
++        __u32 t0sz = (__u32)(vtcr & 0x3FULL);
++        __u32 sl0 = (__u32)((vtcr >> 6) & 0x3ULL);
++        __u32 sl2 = (__u32)((vtcr >> 33) & 0x1ULL);
++        cfg->vmid0_pgd_pa = vttbr & 0x0000FFFFFFFFF001ULL;
++        cfg->s2_ia_bits = (t0sz > 0U && t0sz <= 48U) ? (64U - t0sz) : 40U;
++        cfg->s2_start_level = (sl2 == 0U && sl0 <= 2U) ? (2U - sl0) : 1U;
++    }
++
++    g_rt.initialized = true;
++    return 0;
++}
++
++void rurihv_el2_hvc_handler(struct user_pt_regs *regs)
++{
++    unsigned long op = (unsigned long)regs->regs[1];
++
++    switch (op) {
++    case RURIHV_HVC_OP_BOOTSTRAP: {
++        __s64 rc = bootstrap_shared_memory(regs->regs[2], (__s64)regs->regs[3], regs->regs[4]);
++        regs->regs[0] = (__u64)rc;
++        break;
++    }
++    case RURIHV_HVC_OP_CORE_QUERY: {
++        __u32 flags_out[RURIHV_MAX_EL2_MODS];
++        if (!g_rt.initialized) {
++            regs->regs[0] = (__u64)-19LL;
++            break;
++        }
++        if (g_rt.cfg_hyp)
++            g_rt.cfg_hyp->s2_pool_used_out = g_rt.s2_pool_used;
++        for (__u32 i = 0U; i < RURIHV_MAX_EL2_MODS; ++i)
++            flags_out[i] = slot_hook_flags(&g_el2_mods[i]);
++        if (g_rt.aux_hyp)
++            memcpy(g_rt.aux_hyp, flags_out, sizeof(flags_out));
++        regs->regs[0] = 0ULL;
++        break;
++    }
++    case RURIHV_HVC_OP_CPU_SYNC: {
++        bool enable = regs->regs[2] != 0ULL;
++        __u32 target_hint = (__u32)regs->regs[3];
++        __u32 sync_cpu = call_ops_smp_id();
++        __u64 cur_tid = current_el0_thread_id();
++        __u32 mask = g_active_ctx_hook_mask;
++#ifdef MODULE
++        if (enable)
++            call_ops_update_hfgwtr(HFGWTR_EL2_TTBR0_EL1_BIT, 0);
++        else
++            call_ops_update_hfgwtr(0, HFGWTR_EL2_TTBR0_EL1_BIT);
++#endif
++        if (!enable || mask == 0U)
++            rurihv_set_cpu_pmu_armed(false);
++
++        for (__u32 i = 0U; i < RURIHV_MAX_EL2_MODS && mask != 0U; ++i) {
++            if ((mask & (1U << i)) != 0U) {
++                mask &= ~(1U << i);
++                if (g_el2_mods[i].active && g_el2_mods[i].cpu_sync_hook) {
++                    call_mod_cpu_sync_nokcfi(
++                        (__u64)(uintptr_t)g_el2_mods[i].cpu_sync_hook,
++                        sync_cpu,
++                        cur_tid,
++                        enable,
++                        target_hint);
++                }
++            }
++        }
++        regs->regs[0] = 0ULL;
++        break;
++    }
++    case RURIHV_HVC_OP_TEARDOWN: {
++#ifdef MODULE
++        call_ops_update_hfgwtr(0, HFGWTR_EL2_TTBR0_EL1_BIT);
++#endif
++        g_active_trap_hook_mask = 0U;
++        g_active_s2_perm_mask = 0U;
++        g_active_ctx_hook_mask = 0U;
++        g_bound_cntvoff_ptr = NULL;
++        rurihv_bind_target_cntvoff_ptr(NULL);
++        rurihv_reset_hyp_cntvoff_state();
++        rurihv_set_cpu_pmu_armed(false);
++        if (g_rt.initialized) {
++            if (g_rt.s2_pool_hyp)
++                call_ops_unpin_shared(g_rt.s2_pool_hyp, (size_t)g_rt.s2_pool_pages * 4096U);
++            call_ops_unpin_shared(g_rt.aux_hyp, 4096U);
++            call_ops_unpin_shared(g_rt.ring_hyp, (size_t)g_rt.ring_bytes);
++            call_ops_unpin_shared(g_rt.cfg_hyp, 4096U);
++            g_rt.initialized = false;
++        }
++        regs->regs[0] = 0ULL;
++        break;
++    }
++    case RURIHV_HVC_OP_CTX_SWITCH: {
++        __u64 bound_pgd = 0ULL;
++        __u32 sw_cpu;
++        __u32 mask = g_active_ctx_hook_mask;
++        if (!g_rt.initialized || mask == 0U) {
++            regs->regs[0] = 0ULL;
++            break;
++        }
++        sw_cpu = call_ops_smp_id();
++        clear_cpu_trap_stamp(sw_cpu);
++        for (__u32 i = 0U; i < RURIHV_MAX_EL2_MODS && mask != 0U; ++i) {
++            if ((mask & (1U << i)) != 0U) {
++                mask &= ~(1U << i);
++                if (g_el2_mods[i].active && g_el2_mods[i].ctx_switch_hook) {
++                    __u64 mod_bound = 0ULL;
++                    call_mod_ctx_switch_nokcfi(
++                        (__u64)(uintptr_t)g_el2_mods[i].ctx_switch_hook,
++                        sw_cpu,
++                        regs->regs[2],
++                        regs->regs[3],
++                        (__u32)(regs->regs[4] & 0xFFFFFFFFULL),
++                        (__u32)(regs->regs[4] >> 32),
++                        &mod_bound);
++                    if (mod_bound != 0ULL)
++                        bound_pgd = mod_bound;
++                }
++            }
++        }
++        regs->regs[0] = bound_pgd;
++        break;
++    }
++    case RURIHV_HVC_OP_MOD_ALLOC: {
++        __u32 slot_idx = (__u32)regs->regs[2];
++        __u64 nr_pages = regs->regs[3];
++        __u64 exec_pages = regs->regs[4];
++        struct rurihv_el2_mod_slot *slot;
++        __u64 hyp_va;
++        __u32 mod_id;
++
++        if (!g_rt.ops_table ||
++            slot_idx >= RURIHV_MAX_EL2_MODS ||
++            nr_pages == 0ULL || nr_pages > RURIHV_MAX_EL2_MOD_PAGES ||
++            exec_pages == 0ULL || exec_pages > nr_pages) {
++            regs->regs[0] = 0ULL;
++            break;
++        }
++        slot = &g_el2_mods[slot_idx];
++        if (slot->active) {
++            regs->regs[0] = 0ULL;
++            break;
++        }
++        if (slot->alloc_hyp_va != 0ULL && nr_pages <= (__u64)slot->alloc_va_pages) {
++            hyp_va = slot->alloc_hyp_va;
++        } else {
++            hyp_va = rurihv_hyp_mod_alloc_va(nr_pages);
++            if (hyp_va == 0ULL) {
++                regs->regs[0] = 0ULL;
++                break;
++            }
++            slot->alloc_hyp_va = hyp_va;
++            slot->alloc_va_pages = (__u32)nr_pages;
++        }
++        mod_id = g_next_el2_mod_id++;
++        if (g_next_el2_mod_id == 0U || g_next_el2_mod_id >= 0x7FFFFFFFU)
++            g_next_el2_mod_id = 1U;
++        slot->mod_id = mod_id;
++        slot->hyp_va = hyp_va;
++        slot->nr_pages = (__u32)nr_pages;
++        slot->exec_pages = (__u32)exec_pages;
++        slot->init_hyp_va = 0ULL;
++        slot->exit_hyp_va = 0ULL;
++        slot->trap_hook = NULL;
++        slot->s2_perm_hook = NULL;
++        slot->resolve_ipa_hook = NULL;
++        slot->host_s2_sync_hook = NULL;
++        slot->ctx_switch_hook = NULL;
++        slot->cpu_sync_hook = NULL;
++        slot->call_hook = NULL;
++        g_active_trap_hook_mask &= ~(1U << slot_idx);
++        g_active_s2_perm_mask &= ~(1U << slot_idx);
++        g_active_ctx_hook_mask &= ~(1U << slot_idx);
++        init_el2_mod_api(&slot->api, mod_id);
++        regs->regs[0] = hyp_va;
++        break;
++    }
++    case RURIHV_HVC_OP_MOD_QUERY_SYM: {
++        __u32 sym_id = (__u32)regs->regs[2];
++        __u64 addr = 0ULL;
++        switch (sym_id) {
++        case RURIHV_EL2_SYM_MODULE_OPS:
++            addr = (__u64)(uintptr_t)g_rt.ops_table;
++            break;
++        case RURIHV_EL2_SYM_MEMCPY:
++            addr = (__u64)(uintptr_t)&memcpy;
++            break;
++        case RURIHV_EL2_SYM_MEMSET:
++            addr = (__u64)(uintptr_t)&memset;
++            break;
++        case RURIHV_EL2_SYM_MEMCMP:
++            addr = (__u64)(uintptr_t)&memcmp;
++            break;
++        case RURIHV_EL2_SYM_MEMMOVE:
++            addr = (__u64)(uintptr_t)&memmove;
++            break;
++        default:
++            addr = 0ULL;
++            break;
++        }
++        regs->regs[0] = addr;
++        break;
++    }
++    case RURIHV_HVC_OP_MOD_MAP_PAGE: {
++        int rc = rurihv_hyp_mod_map_page(regs->regs[2], regs->regs[3], (__u32)regs->regs[4]);
++        regs->regs[0] = (__u64)(__s64)rc;
++        break;
++    }
++    case RURIHV_HVC_OP_MOD_FINALIZE: {
++        __u32 slot_idx = (__u32)regs->regs[2];
++        __u64 init_va = regs->regs[3];
++        __u64 exit_va = regs->regs[4];
++        struct rurihv_el2_mod_slot *slot;
++        __u64 exec_end;
++        int init_rc;
++
++        if (!g_rt.ops_table || slot_idx >= RURIHV_MAX_EL2_MODS) {
++            regs->regs[0] = (__u64)-22LL;
++            break;
++        }
++        slot = &g_el2_mods[slot_idx];
++        exec_end = slot->hyp_va + (__u64)slot->exec_pages * 4096ULL;
++        if (slot->active || slot->hyp_va == 0ULL ||
++            (init_va & 3ULL) != 0ULL || init_va < slot->hyp_va || init_va + 4ULL > exec_end ||
++            (exit_va != 0ULL && ((exit_va & 3ULL) != 0ULL || exit_va < slot->hyp_va || exit_va + 4ULL > exec_end))) {
++            regs->regs[0] = (__u64)-22LL;
++            break;
++        }
++        flush_icache_all_is();
++        slot->init_hyp_va = init_va;
++        slot->exit_hyp_va = exit_va;
++        slot->active = true;
++        if (g_rt.cfg_hyp)
++            g_rt.cfg_hyp->ipi_sync_req = 0U;
++        init_rc = call_mod_init_nokcfi(init_va, g_rt.ops_table, &slot->api);
++        if (g_rt.aux_hyp) {
++            __u32 hflags = slot_hook_flags(slot);
++            memcpy(g_rt.aux_hyp, &init_rc, sizeof(init_rc));
++            memcpy(g_rt.aux_hyp + 4, &slot->mod_id, sizeof(slot->mod_id));
++            memcpy(g_rt.aux_hyp + 8, &hflags, sizeof(hflags));
++        }
++        if (init_rc != 0) {
++            g_active_trap_hook_mask &= ~(1U << slot_idx);
++            g_active_s2_perm_mask &= ~(1U << slot_idx);
++            g_active_ctx_hook_mask &= ~(1U << slot_idx);
++#if defined(__aarch64__)
++            __asm__ volatile("dmb ish" ::: "memory");
++#endif
++            if (g_bound_cntvoff_ptr != NULL &&
++                (__u64)(uintptr_t)g_bound_cntvoff_ptr >= slot->hyp_va &&
++                (__u64)(uintptr_t)g_bound_cntvoff_ptr < slot->hyp_va + (__u64)slot->nr_pages * 4096ULL) {
++                g_bound_cntvoff_ptr = NULL;
++                rurihv_bind_target_cntvoff_ptr(NULL);
++            }
++            slot->trap_hook = NULL;
++            slot->s2_perm_hook = NULL;
++            slot->resolve_ipa_hook = NULL;
++            slot->host_s2_sync_hook = NULL;
++            slot->ctx_switch_hook = NULL;
++            slot->cpu_sync_hook = NULL;
++            slot->call_hook = NULL;
++            slot->active = false;
++            slot->hyp_va = 0ULL;
++            slot->nr_pages = 0U;
++            slot->exec_pages = 0U;
++            slot->init_hyp_va = 0ULL;
++            slot->exit_hyp_va = 0ULL;
++            regs->regs[0] = (__u64)(__s64)(init_rc < 0 ? init_rc : -8);
++            break;
++        }
++        regs->regs[0] = 0ULL;
++        break;
++    }
++    case RURIHV_HVC_OP_MOD_EXIT: {
++        __u32 slot_idx = (__u32)regs->regs[2];
++        struct rurihv_el2_mod_slot *slot;
++        __u64 exit_va;
++        __u64 mod_start, mod_end;
++
++        if (slot_idx >= RURIHV_MAX_EL2_MODS || !g_el2_mods[slot_idx].active) {
++            regs->regs[0] = (__u64)-2LL;
++            break;
++        }
++        slot = &g_el2_mods[slot_idx];
++        mod_start = slot->hyp_va;
++        mod_end = mod_start + (__u64)slot->nr_pages * 4096ULL;
++
++        g_active_trap_hook_mask &= ~(1U << slot_idx);
++        g_active_s2_perm_mask &= ~(1U << slot_idx);
++        g_active_ctx_hook_mask &= ~(1U << slot_idx);
++#if defined(__aarch64__)
++        __asm__ volatile("dsb ish" ::: "memory");
++#endif
++        slot->trap_hook = NULL;
++        slot->s2_perm_hook = NULL;
++        slot->resolve_ipa_hook = NULL;
++        slot->host_s2_sync_hook = NULL;
++        slot->ctx_switch_hook = NULL;
++        slot->cpu_sync_hook = NULL;
++        slot->call_hook = NULL;
++
++        if (g_bound_cntvoff_ptr != NULL &&
++            (__u64)(uintptr_t)g_bound_cntvoff_ptr >= mod_start &&
++            (__u64)(uintptr_t)g_bound_cntvoff_ptr < mod_end) {
++            g_bound_cntvoff_ptr = NULL;
++            rurihv_bind_target_cntvoff_ptr(NULL);
++            rurihv_reset_hyp_cntvoff_state();
++            rurihv_set_cpu_pmu_armed(false);
++        }
++
++        if (g_rt.cfg_hyp)
++            g_rt.cfg_hyp->ipi_sync_req = 0U;
++        exit_va = slot->exit_hyp_va;
++        if (exit_va != 0ULL)
++            call_mod_exit_nokcfi(exit_va);
++
++        if (g_active_ctx_hook_mask == 0U && g_rt.cfg_hyp) {
++            g_rt.cfg_hyp->watch_pgd_pa = 0ULL;
++            g_rt.cfg_hyp->watch_cold_uid = 0U;
++            g_rt.cfg_hyp->watch_active = 0U;
++            g_rt.cfg_hyp->watch_sync_seq++;
++            g_rt.cfg_hyp->ipi_sync_req = 1U;
++        }
++
++        slot->active = false;
++        slot->hyp_va = 0ULL;
++        slot->nr_pages = 0U;
++        slot->exec_pages = 0U;
++        slot->init_hyp_va = 0ULL;
++        slot->exit_hyp_va = 0ULL;
++        wake_parked_cores();
++        regs->regs[0] = 0ULL;
++        break;
++    }
++    case RURIHV_HVC_OP_MOD_UNMAP_PAGE: {
++        int rc = rurihv_hyp_mod_unmap_page(regs->regs[2], regs->regs[3]);
++        flush_icache_all_is();
++        regs->regs[0] = (__u64)(__s64)rc;
++        break;
++    }
++    case RURIHV_HVC_OP_MOD_CALL: {
++        __u32 mod_id = (__u32)regs->regs[2];
++        __u32 cmd = (__u32)regs->regs[3];
++        __u32 aux_len = (__u32)regs->regs[4];
++        __u64 args[4] = {0ULL, 0ULL, 0ULL, 0ULL};
++        __u64 res[2] = {0ULL, 0ULL};
++        int idx;
++        __s64 hook_status;
++
++        if (!g_rt.initialized || !g_rt.aux_hyp || !g_rt.cfg_hyp) {
++            regs->regs[0] = (__u64)-19LL;
++            break;
++        }
++        if (aux_len > 4032U)
++            aux_len = 4032U;
++
++        /*
++         * Layout inside the 4096-byte `aux_hyp` page during `RURIHV_HVC_OP_MOD_CALL`:
++         *  - `[0 .. 4031]` (`4032` bytes): module auxiliary RPC payload buffer
++         *  - `[4032 .. 4095]` (`64` bytes): `args[4]` (`32B`) + `res[2]` (`16B`) + `status` (`8B`) + `hflags` (`4B`)
++         */
++        memcpy(args, g_rt.aux_hyp + 4032, 32);
++        idx = find_el2_mod_slot_by_id(mod_id);
++        if (idx < 0) {
++            regs->regs[0] = (__u64)-2LL;
++            break;
++        }
++        if (!g_el2_mods[idx].call_hook) {
++            regs->regs[0] = (__u64)-95LL;
++            break;
++        }
++        g_rt.cfg_hyp->ipi_sync_req = 0U;
++        hook_status = call_mod_call_hook_nokcfi(
++            (__u64)(uintptr_t)g_el2_mods[idx].call_hook,
++            cmd,
++            args,
++            res,
++            g_rt.aux_hyp,
++            aux_len);
++        {
++            __u32 hflags = slot_hook_flags(&g_el2_mods[idx]);
++            memcpy(g_rt.aux_hyp + 4064, res, 16);
++            memcpy(g_rt.aux_hyp + 4080, &hook_status, 8);
++            memcpy(g_rt.aux_hyp + 4088, &hflags, 4);
++        }
++        regs->regs[0] = 0ULL;
++        break;
++    }
++    default:
++        regs->regs[0] = (__u64)-38LL;
++        break;
++    }
++}
++
++int rurihv_el2_module_init(const struct pkvm_module_ops *ops)
++{
++    typedef int (*reg_trap_fn_t)(pkvm_default_trap_cb_t);
++    typedef int (*reg_perm_fn_t)(pkvm_perm_fault_cb_t);
++    reg_trap_fn_t reg_trap;
++    reg_perm_fn_t reg_perm;
++    int rc;
++
++    if (!ops)
++        return -22;
++
++    g_rt.ops_table = (const void *)ops;
++    g_rt.initialized = false;
++
++    reg_trap = (reg_trap_fn_t)ops_slot_fn(RURIHV_OPS_OFF_REG_DEFAULT_TRAP);
++    reg_perm = (reg_perm_fn_t)ops_slot_fn(RURIHV_OPS_OFF_REG_HOST_PERM_FAULT);
++    if (!reg_trap || !reg_perm)
++        return -38;
++
++    rc = reg_trap(rurihv_el2_default_trap_handler);
++    if (rc != 0)
++        return rc;
++
++    rc = reg_perm(rurihv_el2_perm_fault_handler);
++    return rc;
++}
+diff --git a/drivers/rurihv/rurihv_el2_loader.h b/drivers/rurihv/rurihv_el2_loader.h
+new file mode 100644
+index 0000000..bd42cca
+--- /dev/null
++++ b/drivers/rurihv/rurihv_el2_loader.h
+@@ -0,0 +1,1344 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * RuriHV Pure NS-EL2 Dynamic `.ko` / `.o` ELF64 Relocator, Page Donator & RPC Dispatcher
++ * (`kernel/rurihv_el2_loader.h`, included by `kernel/rurihv_drv.c`).
++ */
++#ifndef RURIHV_DRIVER_EL2_LOADER_H
++#define RURIHV_DRIVER_EL2_LOADER_H
++
++#include <linux/elf.h>
++#include <linux/err.h>
++#include <linux/vmalloc.h>
++
++#define RURIHV_EL2_MAX_IMAGE_BYTES (1024UL * 1024UL)
++#define RURIHV_EL2_MAX_EXT_PLT     16U
++#define RURIHV_EL2_MAX_AUX_BYTES   4032U
++
++#ifndef R_AARCH64_ABS64
++#define R_AARCH64_ABS64                 257
++#define R_AARCH64_ABS32                 258
++#define R_AARCH64_ABS16                 259
++#define R_AARCH64_PREL64                260
++#define R_AARCH64_PREL32                261
++#define R_AARCH64_PREL16                262
++#endif
++#ifndef R_AARCH64_MOVW_UABS_G0
++#define R_AARCH64_MOVW_UABS_G0          263
++#define R_AARCH64_MOVW_UABS_G0_NC       264
++#define R_AARCH64_MOVW_UABS_G1          265
++#define R_AARCH64_MOVW_UABS_G1_NC       266
++#define R_AARCH64_MOVW_UABS_G2          267
++#define R_AARCH64_MOVW_UABS_G2_NC       268
++#define R_AARCH64_MOVW_UABS_G3          269
++#endif
++#ifndef R_AARCH64_LD_PREL_LO19
++#define R_AARCH64_LD_PREL_LO19          273
++#endif
++#ifndef R_AARCH64_ADR_PREL_LO21
++#define R_AARCH64_ADR_PREL_LO21         274
++#define R_AARCH64_ADR_PREL_PG_HI21      275
++#define R_AARCH64_ADR_PREL_PG_HI21_NC   276
++#define R_AARCH64_ADD_ABS_LO12_NC       277
++#define R_AARCH64_LDST8_ABS_LO12_NC     278
++#define R_AARCH64_TSTBR14               279
++#define R_AARCH64_CONDBR19              280
++#define R_AARCH64_JUMP26                282
++#define R_AARCH64_CALL26                283
++#define R_AARCH64_LDST16_ABS_LO12_NC    284
++#define R_AARCH64_LDST32_ABS_LO12_NC    285
++#define R_AARCH64_LDST64_ABS_LO12_NC    286
++#define R_AARCH64_LDST128_ABS_LO12_NC   299
++#endif
++
++struct rurihv_el1_mod_record {
++    bool active;
++    __u32 mod_id;
++    __u32 nr_pages;
++    __u32 exec_pages;
++    __u32 ro_pages;
++    __u32 hook_flags;
++    __u64 hyp_va;
++    __u64 init_hyp_va;
++    __u64 exit_hyp_va;
++    char mod_name[64];
++    unsigned long page_vas[RURIHV_MAX_EL2_MOD_PAGES];
++    __u64 page_pfns[RURIHV_MAX_EL2_MOD_PAGES];
++};
++
++static struct rurihv_el1_mod_record g_el1_mods[RURIHV_MAX_EL2_MODS];
++
++struct rurihv_plt_entry {
++    __u64 target_va;
++    __u64 veneer_va;
++};
++
++/* Must be called with `g_drv.lock` held; returns pending `ipi_sync_req` (`0/1/2`). */
++static __u32 rurihv_consume_el2_watch_sync_locked(void)
++{
++    __u32 ipi_req = 0U;
++
++    if (!g_drv.cfg_virt)
++        return 0U;
++
++    if (g_drv.cfg_virt->watch_sync_seq != g_drv.last_watch_sync_seq) {
++        g_drv.last_watch_sync_seq = g_drv.cfg_virt->watch_sync_seq;
++#ifndef MODULE
++        if (g_drv.cfg_virt->watch_active != 0U) {
++            WRITE_ONCE(g_drv.target_pgd_pa,
++                       (unsigned long)(g_drv.cfg_virt->watch_pgd_pa & 0x0000FFFFFFFFFFFEULL));
++            WRITE_ONCE(g_drv.cold_watch_uid, (uid_t)g_drv.cfg_virt->watch_cold_uid);
++            smp_wmb();
++            WRITE_ONCE(rurihv_watch_active, true);
++        } else {
++            WRITE_ONCE(rurihv_watch_active, false);
++            smp_wmb();
++            WRITE_ONCE(g_drv.target_pgd_pa, 0UL);
++            WRITE_ONCE(g_drv.cold_watch_uid, 0);
++        }
++#endif
++    }
++
++    ipi_req = g_drv.cfg_virt->ipi_sync_req;
++    g_drv.cfg_virt->ipi_sync_req = 0U;
++    return ipi_req;
++}
++
++static void rurihv_run_pending_ipi_and_wake(__u32 ipi_req)
++{
++    if (ipi_req == 2U)
++        on_each_cpu(rurihv_cpu_sync_ipi, (void *)1UL, 1);
++    else if (ipi_req == 1U)
++        on_each_cpu(rurihv_cpu_sync_ipi, (void *)0UL, 1);
++
++    if (ring_has_pending_events())
++        wake_up_interruptible(&g_drv.event_wq);
++}
++
++static void rurihv_clean_inval_dcache_page(unsigned long page_kva)
++{
++#if defined(__aarch64__)
++    u64 ctr;
++    size_t line_sz, off;
++
++    asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
++    line_sz = 4UL << ((ctr >> 16) & 0xfUL);
++    if (line_sz < 16UL || line_sz > 256UL)
++        line_sz = 64UL;
++    for (off = 0; off < PAGE_SIZE; off += line_sz)
++        asm volatile("dc civac, %0" :: "r"(page_kva + off) : "memory");
++    asm volatile("dsb ish" ::: "memory");
++#else
++    (void)page_kva;
++#endif
++}
++
++static void rurihv_mod_buf_read(const unsigned long *page_vas,
++                                 size_t off,
++                                 void *dst,
++                                 size_t len)
++{
++    u8 *out = (u8 *)dst;
++    size_t i;
++
++    for (i = 0; i < len; ++i) {
++        size_t pos = off + i;
++        const u8 *pg = (const u8 *)page_vas[pos >> PAGE_SHIFT];
++        out[i] = pg[pos & ~PAGE_MASK];
++    }
++}
++
++static void rurihv_mod_buf_write(unsigned long *page_vas,
++                                  size_t off,
++                                  const void *src,
++                                  size_t len)
++{
++    const u8 *in = (const u8 *)src;
++    size_t i;
++
++    for (i = 0; i < len; ++i) {
++        size_t pos = off + i;
++        u8 *pg = (u8 *)page_vas[pos >> PAGE_SHIFT];
++        pg[pos & ~PAGE_MASK] = in[i];
++    }
++}
++
++static bool rurihv_is_skipped_meta_section(const char *name)
++{
++    if (!name || name[0] == '\0')
++        return true;
++    if (strcmp(name, ".modinfo") == 0 ||
++        strcmp(name, ".gnu.linkonce.this_module") == 0 ||
++        strcmp(name, ".plt") == 0 ||
++        strcmp(name, ".init.plt") == 0 ||
++        strcmp(name, ".text.ftrace_trampoline") == 0 ||
++        strcmp(name, ".hyp.text.ftrace_tramp") == 0 ||
++        strcmp(name, ".eh_frame") == 0 ||
++        strcmp(name, ".eh_frame_hdr") == 0 ||
++        strcmp(name, ".comment") == 0 ||
++        strcmp(name, "__patchable_function_entries") == 0 ||
++        strcmp(name, ".altinstructions") == 0 ||
++        strcmp(name, ".altinstr_replacement") == 0 ||
++        strncmp(name, ".note", 5) == 0 ||
++        strncmp(name, ".BTF", 4) == 0 ||
++        strncmp(name, ".debug", 6) == 0 ||
++        strncmp(name, "__ksymtab", 9) == 0 ||
++        strncmp(name, "__kcrctab", 9) == 0)
++        return true;
++    return false;
++}
++
++static __u32 rurihv_lookup_ext_el2_sym_id(const char *sname)
++{
++    if (!sname)
++        return 0U;
++    if (strcmp(sname, "module_ops") == 0 ||
++        strcmp(sname, "__kvm_nvhe_module_ops") == 0 ||
++        strcmp(sname, "pkvm_ops") == 0 ||
++        strcmp(sname, "__kvm_nvhe_pkvm_ops") == 0)
++        return RURIHV_EL2_SYM_MODULE_OPS;
++    if (strcmp(sname, "memcpy") == 0 ||
++        strcmp(sname, "__memcpy") == 0 ||
++        strcmp(sname, "__kvm_nvhe_memcpy") == 0 ||
++        strcmp(sname, "__kvm_nvhe___memcpy") == 0)
++        return RURIHV_EL2_SYM_MEMCPY;
++    if (strcmp(sname, "memset") == 0 ||
++        strcmp(sname, "__memset") == 0 ||
++        strcmp(sname, "__kvm_nvhe_memset") == 0 ||
++        strcmp(sname, "__kvm_nvhe___memset") == 0)
++        return RURIHV_EL2_SYM_MEMSET;
++    if (strcmp(sname, "memcmp") == 0 ||
++        strcmp(sname, "bcmp") == 0 ||
++        strcmp(sname, "__memcmp") == 0 ||
++        strcmp(sname, "__kvm_nvhe_memcmp") == 0)
++        return RURIHV_EL2_SYM_MEMCMP;
++    if (strcmp(sname, "memmove") == 0 ||
++        strcmp(sname, "__memmove") == 0 ||
++        strcmp(sname, "__kvm_nvhe_memmove") == 0 ||
++        strcmp(sname, "__kvm_nvhe___memmove") == 0)
++        return RURIHV_EL2_SYM_MEMMOVE;
++    return 0U;
++}
++
++static int rurihv_init_sym_rank(const char *sname, bool hyp_only)
++{
++    if (!sname)
++        return 0;
++    if (strcmp(sname, "el2_mod_init") == 0)
++        return 5;
++    if (strcmp(sname, "rurihv_el2_mod_init") == 0)
++        return 4;
++    if (strcmp(sname, "__kvm_nvhe_el2_mod_init") == 0)
++        return 3;
++    if (strcmp(sname, "__kvm_nvhe_rurihv_el2_mod_init") == 0)
++        return 2;
++    if (!hyp_only && strcmp(sname, "init_module") == 0)
++        return 1;
++    return 0;
++}
++
++static int rurihv_exit_sym_rank(const char *sname, bool hyp_only)
++{
++    if (!sname)
++        return 0;
++    if (strcmp(sname, "el2_mod_exit") == 0)
++        return 5;
++    if (strcmp(sname, "rurihv_el2_mod_exit") == 0)
++        return 4;
++    if (strcmp(sname, "__kvm_nvhe_el2_mod_exit") == 0)
++        return 3;
++    if (strcmp(sname, "__kvm_nvhe_rurihv_el2_mod_exit") == 0)
++        return 2;
++    if (!hyp_only && strcmp(sname, "cleanup_module") == 0)
++        return 1;
++    return 0;
++}
++
++static int rurihv_map_mod_page_with_topup(__u64 pfn, __u64 page_hyp_va, __u32 prot_kind)
++{
++    int attempt;
++    long rc = -ENOMEM;
++
++    for (attempt = 0; attempt < 4; ++attempt) {
++        rc = rurihv_hvc_call(RURIHV_HVC_OP_MOD_MAP_PAGE,
++                              (unsigned long)pfn,
++                              (unsigned long)page_hyp_va,
++                              (unsigned long)prot_kind);
++        if (rc != -ENOMEM)
++            break;
++#if !defined(MODULE) && defined(CONFIG_CMA)
++        if (pkvm_host_stage2_topup(GFP_KERNEL) != 0)
++            break;
++#else
++        break;
++#endif
++    }
++    return (int)rc;
++}
++
++static __u64 rurihv_get_or_emit_plt(unsigned long *page_vas,
++                                     __u64 hyp_va_base,
++                                     size_t plt_base_off,
++                                     struct rurihv_plt_entry *plts,
++                                     __u32 *plt_count,
++                                     __u64 target_va)
++{
++    __u32 i;
++    size_t entry_off;
++    __u64 veneer_va;
++    u32 ldr_x16 = 0x58000050U;
++    u32 br_x16  = 0xd61f0200U;
++
++    for (i = 0; i < *plt_count; ++i) {
++        if (plts[i].target_va == target_va)
++            return plts[i].veneer_va;
++    }
++    if (*plt_count >= RURIHV_EL2_MAX_EXT_PLT)
++        return 0ULL;
++
++    entry_off = plt_base_off + (size_t)(*plt_count) * 16UL;
++    veneer_va = hyp_va_base + (__u64)entry_off;
++    rurihv_mod_buf_write(page_vas, entry_off + 0UL, &ldr_x16, 4UL);
++    rurihv_mod_buf_write(page_vas, entry_off + 4UL, &br_x16, 4UL);
++    rurihv_mod_buf_write(page_vas, entry_off + 8UL, &target_va, 8UL);
++
++    plts[*plt_count].target_va = target_va;
++    plts[*plt_count].veneer_va = veneer_va;
++    (*plt_count)++;
++    return veneer_va;
++}
++
++static int rurihv_emit_bti_branch_stub(unsigned long *page_vas,
++                                        size_t stub_off,
++                                        size_t target_off)
++{
++    u32 bti_c = 0xd503245fU;
++    s64 disp = (s64)target_off - (s64)(stub_off + 4UL);
++    u32 b_insn;
++
++    if ((disp & 3LL) != 0LL || disp < -(1LL << 27) || disp >= (1LL << 27))
++        return -ENOEXEC;
++    b_insn = 0x14000000U | ((u32)(disp >> 2) & 0x03ffffffU);
++    rurihv_mod_buf_write(page_vas, stub_off + 0UL, &bti_c, 4UL);
++    rurihv_mod_buf_write(page_vas, stub_off + 4UL, &b_insn, 4UL);
++    return 0;
++}
++
++static int rurihv_apply_one_rela(unsigned long *page_vas,
++                                  __u64 hyp_va_base,
++                                  size_t total_bytes,
++                                  size_t loc_off,
++                                  __u32 r_type,
++                                  __u64 S,
++                                  __s64 A,
++                                  size_t plt_base_off,
++                                  struct rurihv_plt_entry *plts,
++                                  __u32 *plt_count,
++                                  char err_buf[56])
++{
++    __u64 val = (__u64)((__s64)S + A);
++    __u64 P = hyp_va_base + (__u64)loc_off;
++
++    switch (r_type) {
++    case 0U:
++    case 256U:
++        return 0;
++    case R_AARCH64_ABS64:
++        if (loc_off + 8UL > total_bytes)
++            return -ENOEXEC;
++        rurihv_mod_buf_write(page_vas, loc_off, &val, 8UL);
++        return 0;
++    case R_AARCH64_ABS32: {
++        u32 v32 = (u32)val;
++        if (loc_off + 4UL > total_bytes)
++            return -ENOEXEC;
++        if ((__s64)val < -(1LL << 31) || (__s64)val >= (1LL << 32)) {
++            scnprintf(err_buf, 56, "ABS32 overflow");
++            return -ERANGE;
++        }
++        rurihv_mod_buf_write(page_vas, loc_off, &v32, 4UL);
++        return 0;
++    }
++    case R_AARCH64_ABS16: {
++        u16 v16 = (u16)val;
++        if (loc_off + 2UL > total_bytes)
++            return -ENOEXEC;
++        rurihv_mod_buf_write(page_vas, loc_off, &v16, 2UL);
++        return 0;
++    }
++    case R_AARCH64_PREL64: {
++        u64 prel = val - P;
++        if (loc_off + 8UL > total_bytes)
++            return -ENOEXEC;
++        rurihv_mod_buf_write(page_vas, loc_off, &prel, 8UL);
++        return 0;
++    }
++    case R_AARCH64_PREL32: {
++        s64 prel = (s64)val - (s64)P;
++        u32 v32 = (u32)prel;
++        if (loc_off + 4UL > total_bytes)
++            return -ENOEXEC;
++        if (prel < -(1LL << 31) || prel >= (1LL << 32)) {
++            scnprintf(err_buf, 56, "PREL32 overflow");
++            return -ERANGE;
++        }
++        rurihv_mod_buf_write(page_vas, loc_off, &v32, 4UL);
++        return 0;
++    }
++    case R_AARCH64_PREL16: {
++        u16 v16 = (u16)(val - P);
++        if (loc_off + 2UL > total_bytes)
++            return -ENOEXEC;
++        rurihv_mod_buf_write(page_vas, loc_off, &v16, 2UL);
++        return 0;
++    }
++    case R_AARCH64_MOVW_UABS_G0:
++    case R_AARCH64_MOVW_UABS_G0_NC:
++    case R_AARCH64_MOVW_UABS_G1:
++    case R_AARCH64_MOVW_UABS_G1_NC:
++    case R_AARCH64_MOVW_UABS_G2:
++    case R_AARCH64_MOVW_UABS_G2_NC:
++    case R_AARCH64_MOVW_UABS_G3: {
++        u32 insn, imm16;
++        unsigned int shift = 0U;
++        if (loc_off + 4UL > total_bytes)
++            return -ENOEXEC;
++        if (r_type == R_AARCH64_MOVW_UABS_G1 || r_type == R_AARCH64_MOVW_UABS_G1_NC)
++            shift = 16U;
++        else if (r_type == R_AARCH64_MOVW_UABS_G2 || r_type == R_AARCH64_MOVW_UABS_G2_NC)
++            shift = 32U;
++        else if (r_type == R_AARCH64_MOVW_UABS_G3)
++            shift = 48U;
++        imm16 = (u32)((val >> shift) & 0xffffULL);
++        rurihv_mod_buf_read(page_vas, loc_off, &insn, 4UL);
++        insn = (insn & ~(0xffffU << 5)) | (imm16 << 5);
++        rurihv_mod_buf_write(page_vas, loc_off, &insn, 4UL);
++        return 0;
++    }
++    case R_AARCH64_ADR_PREL_LO21: {
++        s64 disp = (s64)val - (s64)P;
++        u32 insn, imm;
++        if (loc_off + 4UL > total_bytes)
++            return -ENOEXEC;
++        if (disp < -(1LL << 20) || disp >= (1LL << 20)) {
++            scnprintf(err_buf, 56, "ADR_PREL_LO21 out of range");
++            return -ERANGE;
++        }
++        imm = (u32)disp & 0x1fffffU;
++        rurihv_mod_buf_read(page_vas, loc_off, &insn, 4UL);
++        insn &= ~((0x3U << 29) | (0x7ffffU << 5));
++        insn |= ((imm & 0x3U) << 29) | ((imm >> 2) << 5);
++        rurihv_mod_buf_write(page_vas, loc_off, &insn, 4UL);
++        return 0;
++    }
++    case R_AARCH64_ADR_PREL_PG_HI21:
++    case R_AARCH64_ADR_PREL_PG_HI21_NC: {
++        s64 page_disp = ((s64)(val & ~0xfffULL) - (s64)(P & ~0xfffULL)) >> 12;
++        u32 insn, imm;
++        if (loc_off + 4UL > total_bytes)
++            return -ENOEXEC;
++        if (r_type == R_AARCH64_ADR_PREL_PG_HI21 &&
++            (page_disp < -(1LL << 20) || page_disp >= (1LL << 20))) {
++            scnprintf(err_buf, 56, "ADRP >4GB (use ops/api ptr)");
++            return -ERANGE;
++        }
++        imm = (u32)page_disp & 0x1fffffU;
++        rurihv_mod_buf_read(page_vas, loc_off, &insn, 4UL);
++        insn &= ~((0x3U << 29) | (0x7ffffU << 5));
++        insn |= ((imm & 0x3U) << 29) | ((imm >> 2) << 5);
++        rurihv_mod_buf_write(page_vas, loc_off, &insn, 4UL);
++        return 0;
++    }
++    case R_AARCH64_ADD_ABS_LO12_NC: {
++        u32 insn;
++        u32 imm12 = (u32)(val & 0xfffULL);
++        if (loc_off + 4UL > total_bytes)
++            return -ENOEXEC;
++        rurihv_mod_buf_read(page_vas, loc_off, &insn, 4UL);
++        insn = (insn & ~(0xfffU << 10)) | (imm12 << 10);
++        rurihv_mod_buf_write(page_vas, loc_off, &insn, 4UL);
++        return 0;
++    }
++    case R_AARCH64_LDST8_ABS_LO12_NC:
++    case R_AARCH64_LDST16_ABS_LO12_NC:
++    case R_AARCH64_LDST32_ABS_LO12_NC:
++    case R_AARCH64_LDST64_ABS_LO12_NC:
++    case R_AARCH64_LDST128_ABS_LO12_NC: {
++        unsigned int shift = 0U;
++        u32 insn, imm12;
++        if (loc_off + 4UL > total_bytes)
++            return -ENOEXEC;
++        if (r_type == R_AARCH64_LDST16_ABS_LO12_NC)
++            shift = 1U;
++        else if (r_type == R_AARCH64_LDST32_ABS_LO12_NC)
++            shift = 2U;
++        else if (r_type == R_AARCH64_LDST64_ABS_LO12_NC)
++            shift = 3U;
++        else if (r_type == R_AARCH64_LDST128_ABS_LO12_NC)
++            shift = 4U;
++        if ((val & ((1ULL << shift) - 1ULL)) != 0ULL) {
++            scnprintf(err_buf, 56, "misaligned LDST_ABS_LO12");
++            return -ENOEXEC;
++        }
++        imm12 = (u32)((val & 0xfffULL) >> shift);
++        rurihv_mod_buf_read(page_vas, loc_off, &insn, 4UL);
++        insn = (insn & ~(0xfffU << 10)) | (imm12 << 10);
++        rurihv_mod_buf_write(page_vas, loc_off, &insn, 4UL);
++        return 0;
++    }
++    case R_AARCH64_LD_PREL_LO19:
++    case R_AARCH64_CONDBR19: {
++        s64 disp = (s64)val - (s64)P;
++        u32 insn, imm19;
++        if (loc_off + 4UL > total_bytes)
++            return -ENOEXEC;
++        if ((disp & 3LL) != 0LL || disp < -(1LL << 20) || disp >= (1LL << 20)) {
++            scnprintf(err_buf, 56, "CONDBR19/PREL19 out of range");
++            return -ERANGE;
++        }
++        imm19 = ((u32)(disp >> 2)) & 0x7ffffU;
++        rurihv_mod_buf_read(page_vas, loc_off, &insn, 4UL);
++        insn = (insn & ~(0x7ffffU << 5)) | (imm19 << 5);
++        rurihv_mod_buf_write(page_vas, loc_off, &insn, 4UL);
++        return 0;
++    }
++    case R_AARCH64_TSTBR14: {
++        s64 disp = (s64)val - (s64)P;
++        u32 insn, imm14;
++        if (loc_off + 4UL > total_bytes)
++            return -ENOEXEC;
++        if ((disp & 3LL) != 0LL || disp < -(1LL << 15) || disp >= (1LL << 15)) {
++            scnprintf(err_buf, 56, "TSTBR14 out of range");
++            return -ERANGE;
++        }
++        imm14 = ((u32)(disp >> 2)) & 0x3fffU;
++        rurihv_mod_buf_read(page_vas, loc_off, &insn, 4UL);
++        insn = (insn & ~(0x3fffU << 5)) | (imm14 << 5);
++        rurihv_mod_buf_write(page_vas, loc_off, &insn, 4UL);
++        return 0;
++    }
++    case R_AARCH64_JUMP26:
++    case R_AARCH64_CALL26: {
++        s64 disp = (s64)val - (s64)P;
++        u32 insn;
++        if (loc_off + 4UL > total_bytes)
++            return -ENOEXEC;
++        if ((disp & 3LL) != 0LL)
++            return -ENOEXEC;
++        if (disp < -(1LL << 27) || disp >= (1LL << 27)) {
++            __u64 veneer = rurihv_get_or_emit_plt(
++                page_vas, hyp_va_base, plt_base_off, plts, plt_count, val);
++            if (veneer == 0ULL) {
++                scnprintf(err_buf, 56, "EL2 PLT table full");
++                return -ENOSPC;
++            }
++            disp = (s64)veneer - (s64)P;
++            if ((disp & 3LL) != 0LL || disp < -(1LL << 27) || disp >= (1LL << 27)) {
++                scnprintf(err_buf, 56, "PLT veneer out of range");
++                return -ERANGE;
++            }
++        }
++        rurihv_mod_buf_read(page_vas, loc_off, &insn, 4UL);
++        insn = (insn & ~0x03ffffffU) | ((u32)(disp >> 2) & 0x03ffffffU);
++        rurihv_mod_buf_write(page_vas, loc_off, &insn, 4UL);
++        return 0;
++    }
++    default:
++        scnprintf(err_buf, 56, "unsupported reloc type %u", r_type);
++        return -ENOEXEC;
++    }
++}
++
++struct rurihv_loader_work {
++    bool sec_loaded[512];
++    __u8 sec_prot[512];
++    size_t sec_mod_off[512];
++    unsigned long page_vas[RURIHV_MAX_EL2_MOD_PAGES];
++    __u64 page_pfns[RURIHV_MAX_EL2_MOD_PAGES];
++    struct rurihv_plt_entry plts[RURIHV_EL2_MAX_EXT_PLT];
++};
++
++static long rurihv_el2_insmod(struct rurihv_el2_insmod_req __user *ureq)
++{
++    struct rurihv_el2_insmod_req req;
++    struct rurihv_loader_work *wk = NULL;
++    u8 *img = NULL;
++    size_t img_sz;
++    const Elf64_Ehdr *ehdr;
++    const Elf64_Shdr *shdrs;
++    const char *shstrtab;
++    size_t shstr_sz;
++    bool hyp_only = false;
++    u16 i;
++    size_t cur_off = 0UL;
++    size_t plt_base_off = 0UL;
++    size_t init_stub_off = 0UL;
++    size_t exit_stub_off = 0UL;
++    size_t exec_pages = 0UL, ro_pages = 0UL, rw_pages = 0UL, total_pages = 0UL;
++    size_t ro_base_off, rw_base_off, total_bytes;
++    int slot_idx = -1;
++    __u64 hyp_va_base = 0ULL;
++    const Elf64_Shdr *symtab_sec = NULL;
++    const Elf64_Sym *syms = NULL;
++    size_t nr_syms = 0UL;
++    const char *strtab = NULL;
++    size_t strtab_sz = 0UL;
++    int best_init_rank = 0, best_exit_rank = 0;
++    size_t init_target_off = 0UL, exit_target_off = 0UL;
++    bool has_init = false, has_exit = false;
++    __u32 plt_count = 0U;
++    size_t mapped_pages = 0UL;
++    __u32 pending_ipi = 0U;
++    long rc = 0;
++
++    if (!ureq || copy_from_user(&req, ureq, sizeof(req)))
++        return -EFAULT;
++
++    req.out_mod_id = 0U;
++    req.out_init_rc = 0;
++    req.out_hyp_va = 0ULL;
++    req.out_nr_pages = 0U;
++    memset(req.out_err_msg, 0, sizeof(req.out_err_msg));
++    req.mod_name[sizeof(req.mod_name) - 1] = '\0';
++
++    if (req.image_user_ptr == 0ULL ||
++        req.image_size < sizeof(Elf64_Ehdr) ||
++        req.image_size > RURIHV_EL2_MAX_IMAGE_BYTES) {
++        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "invalid image size");
++        rc = -EINVAL;
++        goto out_copy;
++    }
++
++    img_sz = (size_t)req.image_size;
++    img = (u8 *)vmalloc(img_sz);
++    wk = kzalloc(sizeof(*wk), GFP_KERNEL);
++    if (!img || !wk) {
++        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "out of EL1 staging memory");
++        rc = -ENOMEM;
++        goto out_free_stage;
++    }
++
++    if (copy_from_user(img, (const void __user *)(uintptr_t)req.image_user_ptr, img_sz)) {
++        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "EFAULT reading ELF image");
++        rc = -EFAULT;
++        goto out_free_stage;
++    }
++
++    ehdr = (const Elf64_Ehdr *)img;
++    if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
++        ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
++        ehdr->e_ident[EI_DATA] != ELFDATA2LSB ||
++        ehdr->e_type != ET_REL ||
++        ehdr->e_machine != EM_AARCH64 ||
++        ehdr->e_shentsize != sizeof(Elf64_Shdr) ||
++        ehdr->e_shnum == 0 || ehdr->e_shnum > 512 ||
++        ehdr->e_shstrndx >= ehdr->e_shnum) {
++        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "not an AArch64 ELF64 ET_REL .ko/.o");
++        rc = -ENOEXEC;
++        goto out_free_stage;
++    }
++
++    if (ehdr->e_shoff > img_sz ||
++        (size_t)ehdr->e_shnum * sizeof(Elf64_Shdr) > img_sz - (size_t)ehdr->e_shoff) {
++        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "corrupt ELF section header table");
++        rc = -ENOEXEC;
++        goto out_free_stage;
++    }
++
++    shdrs = (const Elf64_Shdr *)(img + ehdr->e_shoff);
++    for (i = 0; i < ehdr->e_shnum; ++i) {
++        if (shdrs[i].sh_type != SHT_NOBITS) {
++            if (shdrs[i].sh_offset > img_sz ||
++                shdrs[i].sh_size > img_sz - (size_t)shdrs[i].sh_offset) {
++                scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "section %u exceeds file size", i);
++                rc = -ENOEXEC;
++                goto out_free_stage;
++            }
++        } else if (shdrs[i].sh_size > RURIHV_EL2_MAX_IMAGE_BYTES) {
++            scnprintf(req.out_err_msg, sizeof(req.out_err_msg), ".bss section too large");
++            rc = -EFBIG;
++            goto out_free_stage;
++        }
++        if (shdrs[i].sh_type == SHT_SYMTAB)
++            symtab_sec = &shdrs[i];
++    }
++
++    if (shdrs[ehdr->e_shstrndx].sh_type != SHT_STRTAB ||
++        shdrs[ehdr->e_shstrndx].sh_size == 0) {
++        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "invalid shstrtab");
++        rc = -ENOEXEC;
++        goto out_free_stage;
++    }
++    shstrtab = (const char *)(img + shdrs[ehdr->e_shstrndx].sh_offset);
++    shstr_sz = (size_t)shdrs[ehdr->e_shstrndx].sh_size;
++    if (shstrtab[shstr_sz - 1] != '\0') {
++        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "unterminated shstrtab");
++        rc = -ENOEXEC;
++        goto out_free_stage;
++    }
++
++    if (!symtab_sec || symtab_sec->sh_entsize != sizeof(Elf64_Sym) ||
++        symtab_sec->sh_link >= ehdr->e_shnum ||
++        shdrs[symtab_sec->sh_link].sh_type != SHT_STRTAB ||
++        shdrs[symtab_sec->sh_link].sh_size == 0) {
++        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "missing ELF .symtab/.strtab");
++        rc = -ENOEXEC;
++        goto out_free_stage;
++    }
++    syms = (const Elf64_Sym *)(img + symtab_sec->sh_offset);
++    nr_syms = (size_t)symtab_sec->sh_size / sizeof(Elf64_Sym);
++    strtab = (const char *)(img + shdrs[symtab_sec->sh_link].sh_offset);
++    strtab_sz = (size_t)shdrs[symtab_sec->sh_link].sh_size;
++    if (strtab[strtab_sz - 1] != '\0') {
++        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "unterminated strtab");
++        rc = -ENOEXEC;
++        goto out_free_stage;
++    }
++
++    for (i = 1; i < ehdr->e_shnum; ++i) {
++        const char *sname;
++        if (shdrs[i].sh_name >= shstr_sz)
++            continue;
++        sname = shstrtab + shdrs[i].sh_name;
++        if ((shdrs[i].sh_flags & SHF_ALLOC) &&
++            (shdrs[i].sh_flags & SHF_EXECINSTR) &&
++            shdrs[i].sh_size > 0 &&
++            (strcmp(sname, ".hyp.text") == 0 || strncmp(sname, ".hyp.text.", 10) == 0)) {
++            hyp_only = true;
++            break;
++        }
++    }
++
++    for (i = 1; i < ehdr->e_shnum; ++i) {
++        const char *sname;
++        if (!(shdrs[i].sh_flags & SHF_ALLOC))
++            continue;
++        if (shdrs[i].sh_name >= shstr_sz) {
++            scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "corrupt section name");
++            rc = -ENOEXEC;
++            goto out_free_stage;
++        }
++        sname = shstrtab + shdrs[i].sh_name;
++        if (rurihv_is_skipped_meta_section(sname))
++            continue;
++        if (hyp_only && strncmp(sname, ".hyp.", 5) != 0)
++            continue;
++
++        wk->sec_loaded[i] = true;
++        if (shdrs[i].sh_flags & SHF_EXECINSTR)
++            wk->sec_prot[i] = RURIHV_EL2_PROT_EXEC;
++        else if (shdrs[i].sh_flags & SHF_WRITE)
++            wk->sec_prot[i] = RURIHV_EL2_PROT_RW;
++        else
++            wk->sec_prot[i] = RURIHV_EL2_PROT_RO;
++    }
++
++    cur_off = 0UL;
++    for (i = 1; i < ehdr->e_shnum; ++i) {
++        size_t align;
++        if (!wk->sec_loaded[i] || wk->sec_prot[i] != RURIHV_EL2_PROT_EXEC)
++            continue;
++        align = (size_t)shdrs[i].sh_addralign;
++        if (align < 4UL)
++            align = 4UL;
++        if (align > PAGE_SIZE)
++            align = PAGE_SIZE;
++        cur_off = ALIGN(cur_off, align);
++        wk->sec_mod_off[i] = cur_off;
++        cur_off += (size_t)shdrs[i].sh_size;
++    }
++    if (cur_off == 0UL) {
++        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "no executable EL2 code section");
++        rc = -ENOEXEC;
++        goto out_free_stage;
++    }
++    plt_base_off = ALIGN(cur_off, 8UL);
++    init_stub_off = plt_base_off + (size_t)RURIHV_EL2_MAX_EXT_PLT * 16UL;
++    exit_stub_off = init_stub_off + 8UL;
++    cur_off = exit_stub_off + 8UL;
++    exec_pages = PAGE_ALIGN(cur_off) >> PAGE_SHIFT;
++
++    ro_base_off = exec_pages << PAGE_SHIFT;
++    cur_off = ro_base_off;
++    for (i = 1; i < ehdr->e_shnum; ++i) {
++        size_t align;
++        if (!wk->sec_loaded[i] || wk->sec_prot[i] != RURIHV_EL2_PROT_RO)
++            continue;
++        align = (size_t)shdrs[i].sh_addralign;
++        if (align < 8UL)
++            align = 8UL;
++        if (align > PAGE_SIZE)
++            align = PAGE_SIZE;
++        cur_off = ALIGN(cur_off, align);
++        wk->sec_mod_off[i] = cur_off;
++        cur_off += (size_t)shdrs[i].sh_size;
++    }
++    ro_pages = PAGE_ALIGN(cur_off - ro_base_off) >> PAGE_SHIFT;
++
++    rw_base_off = (exec_pages + ro_pages) << PAGE_SHIFT;
++    cur_off = rw_base_off;
++    for (i = 1; i < ehdr->e_shnum; ++i) {
++        size_t align;
++        if (!wk->sec_loaded[i] || wk->sec_prot[i] != RURIHV_EL2_PROT_RW)
++            continue;
++        align = (size_t)shdrs[i].sh_addralign;
++        if (align < 8UL)
++            align = 8UL;
++        if (align > PAGE_SIZE)
++            align = PAGE_SIZE;
++        cur_off = ALIGN(cur_off, align);
++        wk->sec_mod_off[i] = cur_off;
++        cur_off += (size_t)shdrs[i].sh_size;
++    }
++    rw_pages = PAGE_ALIGN(cur_off - rw_base_off) >> PAGE_SHIFT;
++
++    total_pages = exec_pages + ro_pages + rw_pages;
++    if (total_pages == 0UL || total_pages > RURIHV_MAX_EL2_MOD_PAGES) {
++        scnprintf(req.out_err_msg, sizeof(req.out_err_msg),
++                  "module pages (%zu) exceeds limit %u",
++                  total_pages, RURIHV_MAX_EL2_MOD_PAGES);
++        rc = -EFBIG;
++        goto out_free_stage;
++    }
++    total_bytes = total_pages << PAGE_SHIFT;
++
++    {
++        size_t si;
++        for (si = 1; si < nr_syms; ++si) {
++            const Elf64_Sym *sym = &syms[si];
++            const char *sname;
++            int ir, er;
++
++            if (sym->st_name >= strtab_sz ||
++                sym->st_shndx == SHN_UNDEF ||
++                sym->st_shndx >= ehdr->e_shnum ||
++                !wk->sec_loaded[sym->st_shndx] ||
++                wk->sec_prot[sym->st_shndx] != RURIHV_EL2_PROT_EXEC)
++                continue;
++            if (sym->st_value >= shdrs[sym->st_shndx].sh_size)
++                continue;
++            sname = strtab + sym->st_name;
++            ir = rurihv_init_sym_rank(sname, hyp_only);
++            if (ir > best_init_rank) {
++                best_init_rank = ir;
++                init_target_off = wk->sec_mod_off[sym->st_shndx] + (size_t)sym->st_value;
++                has_init = true;
++            }
++            er = rurihv_exit_sym_rank(sname, hyp_only);
++            if (er > best_exit_rank) {
++                best_exit_rank = er;
++                exit_target_off = wk->sec_mod_off[sym->st_shndx] + (size_t)sym->st_value;
++                has_exit = true;
++            }
++        }
++    }
++
++    if (!has_init) {
++        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "missing el2_mod_init symbol");
++        rc = -ENOENT;
++        goto out_free_stage;
++    }
++
++    {
++        size_t pi;
++        for (pi = 0; pi < total_pages; ++pi) {
++            unsigned long pva = get_zeroed_page(GFP_KERNEL);
++            if (!pva) {
++                scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "page alloc failed");
++                rc = -ENOMEM;
++                goto out_free_pages;
++            }
++            wk->page_vas[pi] = pva;
++            wk->page_pfns[pi] = virt_to_phys((void *)pva) >> PAGE_SHIFT;
++        }
++    }
++
++    for (i = 1; i < ehdr->e_shnum; ++i) {
++        if (!wk->sec_loaded[i] || shdrs[i].sh_type == SHT_NOBITS || shdrs[i].sh_size == 0)
++            continue;
++        rurihv_mod_buf_write(wk->page_vas,
++                              wk->sec_mod_off[i],
++                              img + shdrs[i].sh_offset,
++                              (size_t)shdrs[i].sh_size);
++    }
++
++    mutex_lock(&g_drv.lock);
++
++    /* Reject duplicate `mod_name` so idempotent auto-load never double-loads the same module! */
++    if (req.mod_name[0] != '\0') {
++        for (i = 0; i < RURIHV_MAX_EL2_MODS; ++i) {
++            if (g_el1_mods[i].active && strcmp(g_el1_mods[i].mod_name, req.mod_name) == 0) {
++                scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "module already loaded");
++                req.out_mod_id = g_el1_mods[i].mod_id;
++                req.out_hyp_va = g_el1_mods[i].hyp_va;
++                req.out_nr_pages = g_el1_mods[i].nr_pages;
++                rc = -EEXIST;
++                goto out_unlock;
++            }
++        }
++    }
++
++    for (i = 0; i < RURIHV_MAX_EL2_MODS; ++i) {
++        if (!g_el1_mods[i].active) {
++            slot_idx = (int)i;
++            break;
++        }
++    }
++    if (slot_idx < 0) {
++        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "all %u EL2 module slots busy",
++                  RURIHV_MAX_EL2_MODS);
++        rc = -ENOSPC;
++        goto out_unlock;
++    }
++
++    if (req.mod_name[0] == '\0')
++        scnprintf(req.mod_name, sizeof(req.mod_name), "el2_mod_%d", slot_idx);
++
++    hyp_va_base = (__u64)rurihv_hvc_call(RURIHV_HVC_OP_MOD_ALLOC,
++                                          (unsigned long)slot_idx,
++                                          (unsigned long)total_pages,
++                                          (unsigned long)exec_pages);
++    if (hyp_va_base == 0ULL || IS_ERR_VALUE((unsigned long)hyp_va_base)) {
++        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "EL2 VA allocation failed");
++        rc = -ENOMEM;
++        goto out_unlock;
++    }
++
++    for (i = 1; i < ehdr->e_shnum; ++i) {
++        const Elf64_Rela *relas;
++        size_t nr_relas, ri;
++        u32 target_sec;
++
++        if (shdrs[i].sh_type != SHT_RELA)
++            continue;
++        target_sec = shdrs[i].sh_info;
++        if (target_sec >= ehdr->e_shnum || !wk->sec_loaded[target_sec])
++            continue;
++        if (shdrs[i].sh_entsize != sizeof(Elf64_Rela)) {
++            scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "invalid Elf64_Rela entsize");
++            rc = -ENOEXEC;
++            goto out_unlock;
++        }
++
++        relas = (const Elf64_Rela *)(img + shdrs[i].sh_offset);
++        nr_relas = (size_t)shdrs[i].sh_size / sizeof(Elf64_Rela);
++        for (ri = 0; ri < nr_relas; ++ri) {
++            u32 r_type = (u32)ELF64_R_TYPE(relas[ri].r_info);
++            u32 r_sym = (u32)ELF64_R_SYM(relas[ri].r_info);
++            const Elf64_Sym *sym;
++            __u64 S = 0ULL;
++            size_t loc_off;
++            int rel_rc;
++
++            if (r_type == 0U || r_type == 256U)
++                continue;
++            if (r_sym >= nr_syms || relas[ri].r_offset >= shdrs[target_sec].sh_size) {
++                scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "out-of-bounds relocation");
++                rc = -ENOEXEC;
++                goto out_unlock;
++            }
++            sym = &syms[r_sym];
++            if (sym->st_shndx == SHN_ABS) {
++                S = sym->st_value;
++            } else if (sym->st_shndx == SHN_COMMON) {
++                scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "SHN_COMMON unsupported");
++                rc = -ENOEXEC;
++                goto out_unlock;
++            } else if (sym->st_shndx != SHN_UNDEF) {
++                if (sym->st_shndx >= ehdr->e_shnum || !wk->sec_loaded[sym->st_shndx]) {
++                    scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "reloc refs non-EL2 section");
++                    rc = -ENOEXEC;
++                    goto out_unlock;
++                }
++                S = hyp_va_base + (__u64)wk->sec_mod_off[sym->st_shndx] + sym->st_value;
++            } else {
++                const char *sname = (sym->st_name < strtab_sz) ? (strtab + sym->st_name) : "?";
++                __u32 ext_id = rurihv_lookup_ext_el2_sym_id(sname);
++                if (ext_id == 0U) {
++                    scnprintf(req.out_err_msg, sizeof(req.out_err_msg),
++                              "unresolved EL2 sym: %.32s", sname);
++                    rc = -ENOENT;
++                    goto out_unlock;
++                }
++                S = (__u64)rurihv_hvc_call(RURIHV_HVC_OP_MOD_QUERY_SYM, ext_id, 0, 0);
++                if (S == 0ULL) {
++                    scnprintf(req.out_err_msg, sizeof(req.out_err_msg),
++                              "EL2 sym unavailable: %.30s", sname);
++                    rc = -ENOENT;
++                    goto out_unlock;
++                }
++            }
++
++            loc_off = wk->sec_mod_off[target_sec] + (size_t)relas[ri].r_offset;
++            rel_rc = rurihv_apply_one_rela(
++                wk->page_vas,
++                hyp_va_base,
++                total_bytes,
++                loc_off,
++                r_type,
++                S,
++                relas[ri].r_addend,
++                plt_base_off,
++                wk->plts,
++                &plt_count,
++                req.out_err_msg);
++            if (rel_rc != 0) {
++                rc = rel_rc;
++                goto out_unlock;
++            }
++        }
++    }
++
++    rc = rurihv_emit_bti_branch_stub(wk->page_vas, init_stub_off, init_target_off);
++    if (rc != 0) {
++        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "init stub branch out of range");
++        goto out_unlock;
++    }
++    if (has_exit) {
++        rc = rurihv_emit_bti_branch_stub(wk->page_vas, exit_stub_off, exit_target_off);
++        if (rc != 0) {
++            scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "exit stub branch out of range");
++            goto out_unlock;
++        }
++    }
++
++    {
++        size_t pi;
++        for (pi = 0; pi < total_pages; ++pi)
++            rurihv_clean_inval_dcache_page(wk->page_vas[pi]);
++
++        for (pi = 0; pi < total_pages; ++pi) {
++            __u32 prot = (pi < exec_pages)
++                ? RURIHV_EL2_PROT_EXEC
++                : ((pi < exec_pages + ro_pages) ? RURIHV_EL2_PROT_RO : RURIHV_EL2_PROT_RW);
++            int mrc = rurihv_map_mod_page_with_topup(
++                wk->page_pfns[pi],
++                hyp_va_base + (__u64)pi * PAGE_SIZE,
++                prot);
++            if (mrc != 0) {
++                scnprintf(req.out_err_msg, sizeof(req.out_err_msg),
++                          "EL2 map_module_pages failed (%d)", mrc);
++                rc = mrc;
++                goto out_unmap_donated;
++            }
++            mapped_pages++;
++        }
++    }
++
++    {
++        __u64 init_stub_va = hyp_va_base + (__u64)init_stub_off;
++        __u64 exit_stub_va = has_exit ? (hyp_va_base + (__u64)exit_stub_off) : 0ULL;
++        __s32 init_rc = 0;
++        __u32 mod_id = 0U;
++        __u32 hflags = 0U;
++
++        memset(g_drv.aux_virt, 0, 16);
++        rc = rurihv_hvc_call(RURIHV_HVC_OP_MOD_FINALIZE,
++                              (unsigned long)slot_idx,
++                              (unsigned long)init_stub_va,
++                              (unsigned long)exit_stub_va);
++        memcpy(&init_rc, g_drv.aux_virt, sizeof(init_rc));
++        memcpy(&mod_id, (const u8 *)g_drv.aux_virt + 4, sizeof(mod_id));
++        memcpy(&hflags, (const u8 *)g_drv.aux_virt + 8, sizeof(hflags));
++        req.out_init_rc = init_rc;
++
++        if (rc != 0 || init_rc != 0) {
++            scnprintf(req.out_err_msg, sizeof(req.out_err_msg),
++                      "el2_mod_init returned %d", (int)init_rc);
++            if (rc == 0)
++                rc = -ENOEXEC;
++            goto out_unmap_donated;
++        }
++
++        {
++            struct rurihv_el1_mod_record *rec = &g_el1_mods[slot_idx];
++            size_t pi;
++
++            rec->active = true;
++            rec->mod_id = mod_id;
++            rec->nr_pages = (__u32)total_pages;
++            rec->exec_pages = (__u32)exec_pages;
++            rec->ro_pages = (__u32)ro_pages;
++            rec->hook_flags = hflags;
++            rec->hyp_va = hyp_va_base;
++            rec->init_hyp_va = hyp_va_base + (__u64)init_target_off;
++            rec->exit_hyp_va = has_exit ? (hyp_va_base + (__u64)exit_target_off) : 0ULL;
++            strscpy(rec->mod_name, req.mod_name, sizeof(rec->mod_name));
++            for (pi = 0; pi < total_pages; ++pi) {
++                rec->page_vas[pi] = wk->page_vas[pi];
++                rec->page_pfns[pi] = wk->page_pfns[pi];
++                wk->page_vas[pi] = 0UL;
++            }
++        }
++
++        pending_ipi = rurihv_consume_el2_watch_sync_locked();
++        req.out_mod_id = mod_id;
++        req.out_hyp_va = hyp_va_base;
++        req.out_nr_pages = (__u32)total_pages;
++    }
++
++    mutex_unlock(&g_drv.lock);
++    rurihv_run_pending_ipi_and_wake(pending_ipi);
++    goto out_free_stage;
++
++out_unmap_donated:
++    while (mapped_pages > 0UL) {
++        --mapped_pages;
++        (void)rurihv_hvc_call(RURIHV_HVC_OP_MOD_UNMAP_PAGE,
++                               (unsigned long)wk->page_pfns[mapped_pages],
++                               (unsigned long)(hyp_va_base + (__u64)mapped_pages * PAGE_SIZE),
++                               0);
++    }
++out_unlock:
++    mutex_unlock(&g_drv.lock);
++out_free_pages:
++    if (wk) {
++        size_t pi;
++        for (pi = 0; pi < total_pages; ++pi) {
++            if (wk->page_vas[pi] != 0UL)
++                free_page(wk->page_vas[pi]);
++        }
++    }
++out_free_stage:
++    kfree(wk);
++    vfree(img);
++out_copy:
++    (void)copy_to_user(ureq, &req, sizeof(req));
++    return rc;
++}
++
++static long rurihv_el2_rmmod(__u32 mod_id)
++{
++    int slot_idx = -1;
++    __u32 i, p, nr_pages;
++    __u64 hyp_va;
++    __u32 pending_ipi;
++    struct rurihv_el1_mod_record *rec;
++    long rc;
++
++    if (mod_id == 0U)
++        return -EINVAL;
++
++    mutex_lock(&g_drv.lock);
++    for (i = 0; i < RURIHV_MAX_EL2_MODS; ++i) {
++        if (g_el1_mods[i].active && g_el1_mods[i].mod_id == mod_id) {
++            slot_idx = (int)i;
++            break;
++        }
++    }
++    if (slot_idx < 0) {
++        mutex_unlock(&g_drv.lock);
++        return -ENOENT;
++    }
++
++    rec = &g_el1_mods[slot_idx];
++    rc = rurihv_hvc_call(RURIHV_HVC_OP_MOD_EXIT, (unsigned long)slot_idx, 0, 0);
++    if (rc != 0) {
++        mutex_unlock(&g_drv.lock);
++        return rc;
++    }
++
++    pending_ipi = rurihv_consume_el2_watch_sync_locked();
++    nr_pages = rec->nr_pages;
++    hyp_va = rec->hyp_va;
++    mutex_unlock(&g_drv.lock);
++
++    /* Ensure all CPUs disarm traps / VMID 1 before unmapping & freeing module pages */
++    rurihv_run_pending_ipi_and_wake(pending_ipi);
++
++    mutex_lock(&g_drv.lock);
++    for (p = 0; p < nr_pages; ++p) {
++        long urc = rurihv_hvc_call(RURIHV_HVC_OP_MOD_UNMAP_PAGE,
++                                    (unsigned long)rec->page_pfns[p],
++                                    (unsigned long)(hyp_va + (__u64)p * PAGE_SIZE),
++                                    0);
++        if (urc == 0 && rec->page_vas[p] != 0UL)
++            free_page(rec->page_vas[p]);
++        rec->page_vas[p] = 0UL;
++        rec->page_pfns[p] = 0ULL;
++    }
++    rec->active = false;
++    rec->mod_id = 0U;
++    rec->nr_pages = 0U;
++    rec->exec_pages = 0U;
++    rec->ro_pages = 0U;
++    rec->hook_flags = 0U;
++    rec->hyp_va = 0ULL;
++    rec->init_hyp_va = 0ULL;
++    rec->exit_hyp_va = 0ULL;
++    rec->mod_name[0] = '\0';
++    mutex_unlock(&g_drv.lock);
++    return 0;
++}
++
++static long rurihv_el2_lsmod(struct rurihv_el2_mod_info __user *ubuf, size_t max_items)
++{
++    size_t count = 0UL;
++    __u32 live_flags[RURIHV_MAX_EL2_MODS];
++    __u32 i;
++    long err = 0;
++
++    if (max_items > 0UL && !ubuf)
++        return -EFAULT;
++
++    memset(live_flags, 0, sizeof(live_flags));
++    mutex_lock(&g_drv.lock);
++    if (rurihv_hvc_call(RURIHV_HVC_OP_CORE_QUERY, 0, 0, 0) == 0 && g_drv.aux_virt)
++        memcpy(live_flags, g_drv.aux_virt, sizeof(live_flags));
++
++    for (i = 0; i < RURIHV_MAX_EL2_MODS; ++i) {
++        struct rurihv_el2_mod_info info;
++        if (!g_el1_mods[i].active)
++            continue;
++        g_el1_mods[i].hook_flags = live_flags[i];
++        if (max_items > 0UL && count < max_items) {
++            memset(&info, 0, sizeof(info));
++            info.mod_id = g_el1_mods[i].mod_id;
++            info.nr_pages = g_el1_mods[i].nr_pages;
++            info.hyp_va = g_el1_mods[i].hyp_va;
++            info.init_hyp_va = g_el1_mods[i].init_hyp_va;
++            info.hook_flags = g_el1_mods[i].hook_flags;
++            info.exec_pages = g_el1_mods[i].exec_pages;
++            strscpy(info.mod_name, g_el1_mods[i].mod_name, sizeof(info.mod_name));
++            if (copy_to_user(ubuf + count, &info, sizeof(info))) {
++                err = -EFAULT;
++                break;
++            }
++        }
++        if (max_items == 0UL || count < max_items)
++            count++;
++    }
++    mutex_unlock(&g_drv.lock);
++
++    return err != 0 ? err : (long)count;
++}
++
++static long rurihv_el2_mod_call(struct rurihv_el2_mod_call __user *ucall)
++{
++    struct rurihv_el2_mod_call call;
++    __u32 pending_ipi = 0U;
++    long rc;
++
++    if (!ucall || copy_from_user(&call, ucall, sizeof(call)))
++        return -EFAULT;
++    if (call.mod_id == 0U)
++        return -EINVAL;
++    if (call.aux_len > RURIHV_EL2_MAX_AUX_BYTES)
++        return -EINVAL;
++    if (call.aux_flags != RURIHV_AUX_NONE &&
++        (call.aux_len == 0U || call.aux_user_ptr == 0ULL))
++        return -EINVAL;
++
++    mutex_lock(&g_drv.lock);
++    if ((call.aux_flags & RURIHV_AUX_IN) != 0U) {
++        if (copy_from_user(g_drv.aux_virt,
++                           (const void __user *)(uintptr_t)call.aux_user_ptr,
++                           call.aux_len)) {
++            mutex_unlock(&g_drv.lock);
++            return -EFAULT;
++        }
++    }
++    memcpy((u8 *)g_drv.aux_virt + 4032, call.args, 32);
++
++    rc = rurihv_hvc_call(RURIHV_HVC_OP_MOD_CALL,
++                          (unsigned long)call.mod_id,
++                          (unsigned long)call.cmd,
++                          (unsigned long)call.aux_len);
++    if (rc == 0) {
++        __u32 hflags = 0U;
++        __u32 i;
++        memcpy(call.result, (const u8 *)g_drv.aux_virt + 4064, 16);
++        memcpy(&call.status, (const u8 *)g_drv.aux_virt + 4080, 8);
++        memcpy(&hflags, (const u8 *)g_drv.aux_virt + 4088, 4);
++        for (i = 0; i < RURIHV_MAX_EL2_MODS; ++i) {
++            if (g_el1_mods[i].active && g_el1_mods[i].mod_id == call.mod_id) {
++                g_el1_mods[i].hook_flags = hflags;
++                break;
++            }
++        }
++        if ((call.aux_flags & RURIHV_AUX_OUT) != 0U) {
++            if (copy_to_user((void __user *)(uintptr_t)call.aux_user_ptr,
++                             g_drv.aux_virt,
++                             call.aux_len)) {
++                pending_ipi = rurihv_consume_el2_watch_sync_locked();
++                mutex_unlock(&g_drv.lock);
++                rurihv_run_pending_ipi_and_wake(pending_ipi);
++                return -EFAULT;
++            }
++        }
++    }
++    pending_ipi = rurihv_consume_el2_watch_sync_locked();
++    mutex_unlock(&g_drv.lock);
++
++    rurihv_run_pending_ipi_and_wake(pending_ipi);
++
++    if (rc != 0)
++        return rc;
++    if (copy_to_user(ucall, &call, sizeof(call)))
++        return -EFAULT;
++    return 0;
++}
++
++static long rurihv_query_core_info(struct rurihv_core_info __user *uinfo)
++{
++    struct rurihv_core_info info;
++    const struct rurihv_ring_hdr *hdr;
++    __u32 i;
++
++    if (!uinfo)
++        return -EFAULT;
++
++    memset(&info, 0, sizeof(info));
++    info.abi_version = RURIHV_CORE_ABI_VERSION;
++
++    mutex_lock(&g_drv.lock);
++    (void)rurihv_hvc_call(RURIHV_HVC_OP_CORE_QUERY, 0, 0, 0);
++    for (i = 0; i < RURIHV_MAX_EL2_MODS; ++i) {
++        if (g_el1_mods[i].active) {
++            info.active_modules++;
++            info.donated_pages += g_el1_mods[i].nr_pages;
++        }
++    }
++    if (g_drv.cfg_virt) {
++        info.s2_pool_used = g_drv.cfg_virt->s2_pool_used_out;
++        info.s2_pool_total = g_drv.cfg_virt->s2_pool_pages;
++        info.scope_uid_count = g_drv.cfg_virt->scope_uid_count;
++    }
++#ifndef MODULE
++    info.watch_active = READ_ONCE(rurihv_watch_active) ? 1U : 0U;
++#endif
++    info.watch_cold_uid = (__u32)READ_ONCE(g_drv.cold_watch_uid);
++    info.watch_pgd_pa = (__u64)READ_ONCE(g_drv.target_pgd_pa);
++    hdr = (const struct rurihv_ring_hdr *)g_drv.ring_virt;
++    if (hdr)
++        info.dropped_events = READ_ONCE(hdr->dropped_events);
++    mutex_unlock(&g_drv.lock);
++
++    if (copy_to_user(uinfo, &info, sizeof(info)))
++        return -EFAULT;
++    return 0;
++}
++
++static long rurihv_set_scope_uids(const __u32 __user *uuids, size_t count)
++{
++    __u32 tmp[RURIHV_MAX_SCOPE_UIDS];
++
++    if (count > RURIHV_MAX_SCOPE_UIDS)
++        return -EINVAL;
++    if (count > 0UL) {
++        if (!uuids || copy_from_user(tmp, uuids, count * sizeof(__u32)))
++            return -EFAULT;
++    }
++
++    mutex_lock(&g_drv.lock);
++    if (g_drv.cfg_virt) {
++        memset(g_drv.cfg_virt->scope_uids, 0, sizeof(g_drv.cfg_virt->scope_uids));
++        if (count > 0UL)
++            memcpy(g_drv.cfg_virt->scope_uids, tmp, count * sizeof(__u32));
++        smp_wmb();
++        g_drv.cfg_virt->scope_uid_count = (__u32)count;
++    }
++    mutex_unlock(&g_drv.lock);
++    return 0;
++}
++
++#endif /* RURIHV_DRIVER_EL2_LOADER_H */
+diff --git a/drivers/rurihv/rurihv_internal.h b/drivers/rurihv/rurihv_internal.h
+new file mode 100644
+index 0000000..d093c6e
+--- /dev/null
++++ b/drivers/rurihv/rurihv_internal.h
+@@ -0,0 +1,93 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef RURIHV_KERNEL_INTERNAL_H
++#define RURIHV_KERNEL_INTERNAL_H
++
++#ifdef __KERNEL__
++#include <linux/types.h>
++#include <linux/stddef.h>
++#else
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#endif
++
++#ifdef RURIHV_IN_TREE_BUNDLE
++#include "uapi/abi.h"
++#include "uapi/el2_module.h"
++#else
++#include "../uapi/abi.h"
++#include "../uapi/el2_module.h"
++#endif
++#include "pkvm_offsets.h"
++
++/*
++ * Shared configuration page pinned into NS-EL2 via `ops->pin_shared_mem`.
++ * Populated by EL1 (`rurihv_drv.c`) prior to `RURIHV_HVC_OP_BOOTSTRAP` and
++ * used for bidirectional framework watch/scope synchronization.
++ */
++struct rurihv_shared_cfg {
++    __u64 magic;
++    __s64 hyp_physvirt_offset;
++    __u64 kimage_voffset;
++    __s64 memstart_addr;
++    __u64 page_offset;
++    __u64 ring_pa;
++    __u64 ring_bytes;
++    __u32 ring_slots;
++    __u32 s2_xom_supported;
++    __u64 aux_buf_pa;
++    __u64 s2_pool_pa;
++    __u32 s2_pool_pages;
++    __u32 s2_pool_used_out;
++    __u64 vmid0_pgd_pa;
++    __u32 s2_ia_bits;
++    __u32 s2_start_level;
++    __u8  session_key[32];
++    __u64 parked_thread_id;
++    __u64 init_task_kva;
++    __u64 kimage_start_kva;
++    __u64 kimage_end_kva;
++
++    /* Generic EL2 Module -> EL1 Task-Switch Watch & Cross-CPU IPI Sync Bus */
++    __u32 watch_sync_seq;
++    __u32 watch_active;
++    __u32 watch_cold_uid;
++    __u32 ipi_sync_req; /* 0 = none, 1 = sync_off (0UL), 2 = sync_on (1UL) */
++    __u64 watch_pgd_pa;
++
++    /* Framework Scope Authorization Table (0 entries = unrestricted) */
++    __u32 scope_uid_count;
++    __u32 scope_reserved;
++    __u32 scope_uids[RURIHV_MAX_SCOPE_UIDS];
++};
++
++#define RURIHV_CFG_MAGIC             0x5255524948563032ULL
++#define RURIHV_HVC_OP_BOOTSTRAP      1UL
++#define RURIHV_HVC_OP_CORE_QUERY     2UL
++#define RURIHV_HVC_OP_CPU_SYNC       3UL
++#define RURIHV_HVC_OP_TEARDOWN       4UL
++#define RURIHV_HVC_OP_CTX_SWITCH     5UL
++#define RURIHV_HVC_OP_MOD_ALLOC      6UL
++#define RURIHV_HVC_OP_MOD_QUERY_SYM  7UL
++#define RURIHV_HVC_OP_MOD_MAP_PAGE   8UL
++#define RURIHV_HVC_OP_MOD_FINALIZE   9UL
++#define RURIHV_HVC_OP_MOD_EXIT       10UL
++#define RURIHV_HVC_OP_MOD_UNMAP_PAGE 11UL
++#define RURIHV_HVC_OP_MOD_CALL       12UL
++
++#define RURIHV_EL2_PROT_EXEC 0U
++#define RURIHV_EL2_PROT_RO   1U
++#define RURIHV_EL2_PROT_RW   2U
++
++#define RURIHV_EL2_SYM_MODULE_OPS 1U
++#define RURIHV_EL2_SYM_MEMCPY     2U
++#define RURIHV_EL2_SYM_MEMSET     3U
++#define RURIHV_EL2_SYM_MEMCMP     4U
++#define RURIHV_EL2_SYM_MEMMOVE    5U
++
++#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__KERNEL__)
++_Static_assert(sizeof(struct user_pt_regs) == 272, "user_pt_regs size mismatch");
++_Static_assert(sizeof(struct rurihv_shared_cfg) <= 4096, "rurihv_shared_cfg exceeds 4KB page");
++#endif
++
++#endif /* RURIHV_KERNEL_INTERNAL_H */
+diff --git a/kernel/sys.c b/kernel/sys.c
+index 2294574..b60f53f 100644
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -2541,6 +2541,19 @@ SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
+ 		return error;
+ 
+ 	error = 0;
++/* RURIHV_PRCTL_BEGIN */
++#ifdef CONFIG_RURIHV
++	{
++		extern int rurihv_handle_prctl(int opt, unsigned long a2,
++						unsigned long a3, unsigned long a4,
++						unsigned long a5, long *out_ret);
++		long rurihv_ret = 0;
++
++		if (rurihv_handle_prctl(option, arg2, arg3, arg4, arg5, &rurihv_ret))
++			return rurihv_ret;
++	}
++#endif
++/* RURIHV_PRCTL_END */
+ 	switch (option) {
+ 	case PR_SET_PDEATHSIG:
+ 		if (!valid_signal(arg2)) {
+diff --git a/lib/vdso/gettimeofday.c b/lib/vdso/gettimeofday.c
+index 95df015..aa6bf36 100644
+--- a/lib/vdso/gettimeofday.c
++++ b/lib/vdso/gettimeofday.c
+@@ -42,7 +42,7 @@ static __always_inline u64 vdso_shift_ns(u64 ns, u32 shift)
+  */
+ static __always_inline u64 vdso_calc_ns(const struct vdso_clock *vc, u64 cycles, u64 base)
+ {
+-	u64 delta = (cycles - vc->cycle_last) & VDSO_DELTA_MASK(vc);
++	u64 delta = (cycles > vc->cycle_last) ? ((cycles - vc->cycle_last) & VDSO_DELTA_MASK(vc)) : 0;
+ 
+ 	if (likely(vdso_delta_ok(vc, delta)))
+ 		return vdso_shift_ns((delta * vc->mult) + base, vc->shift);

@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: GPL-2.0-only
+menu "RuriHV ARMv9 NS-EL2 Hypervisor Framework"
+
+config RURIHV
+	tristate "RuriHV ARMv9 NS-EL2 modular hypervisor framework"
+	depends on ARM64 && KVM
+	default y
+	help
+	  Enable the RuriHV ARMv9 Non-Secure EL2 modular hypervisor extension
+	  framework on pKVM kernels, providing dynamic ELF64 ET_REL EL2 module
+	  loading, trap/Stage-2/context-switch hook dispatch, and SELinux-compatible
+	  prctl supercall transport.
+	  Select Y for built-in GKI integration, or M to build an out-of-tree DDK
+	  loadable kernel module (rurihv.ko).
+
+config RURIHV_XOM_S2
+	bool "Enable Stage-2 XOM fault translation (ARMv8.6+/v9 FEAT_ATS1A)"
+	depends on RURIHV
+	default y
+	help
+	  Allow loaded NS-EL2 modules to resolve Stage-2 permission faults on
+	  Android execute-only (--execute-only) user segments via FEAT_ATS1A.
+
+config RURIHV_MISCDEV
+	bool "Expose /dev/rurihv misc character device"
+	depends on RURIHV
+	default y if RURIHV=m
+	default n
+	help
+	  Register /dev/rurihv for legacy ioctl/mmap access. Leave N for
+	  built-in GKI deployments, where user-space communicates exclusively
+	  through prctl(RURIHV_PRCTL_OPTION, ...) under SELinux Enforcing.
+
+endmenu

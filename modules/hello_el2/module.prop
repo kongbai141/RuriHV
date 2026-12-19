@@ -1,0 +1,9 @@
+id=hello_el2
+name=EL2 Probe
+version=v1.0.0
+versionCode=101
+author=RuriHV
+description=EL2 特权级状态与物理核心信息探针
+el2Module=el2/hello_el2.ko
+webui=true
+autoload=false

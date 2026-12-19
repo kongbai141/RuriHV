@@ -1,0 +1,29 @@
+name: Bug Report
+description: Report a reproducible issue in RuriHV GKI Core, EL2 Module Loader, or Manager
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: Kernel version (`uname -r`), Android version, integration mode (`setup.sh` / standalone `.patch` / DDK `.ko`), and Manager version.
+      placeholder: |
+        - Kernel: 6.18.x-android17-gki
+        - Integration: standalone patch / setup.sh
+        - Manager: v1.0.0
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction Steps
+      description: Minimal commands (`rurictl` / Manager steps) to reproduce the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Kernel / CLI Logs
+      description: Relevant `dmesg | grep rurihv`, `rurictl info`, or `logcat` output.
+      render: shell

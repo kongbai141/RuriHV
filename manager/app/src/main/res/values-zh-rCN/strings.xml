@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RuriHV</string>
+
+    <string name="nav_home">主页</string>
+    <string name="nav_scope">作用域</string>
+    <string name="nav_modules">模块</string>
+    <string name="nav_settings">设置</string>
+
+    <string name="dialog_ok">确定</string>
+    <string name="dialog_cancel">取消</string>
+
+    <!-- Home -->
+    <string name="home_working">工作中</string>
+    <string name="home_inactive">未激活</string>
+    <string name="home_inactive_desc">未检测到 EL2 框架通道</string>
+    <string name="home_short_info">作用域: %1$d · 模块: %2$d</string>
+    <string name="home_version_info">版本信息</string>
+    <string name="home_device_model">设备</string>
+    <string name="home_kernel">内核版本</string>
+    <string name="home_android_version">Android 版本</string>
+    <string name="home_manager_version">管理器版本</string>
+    <string name="home_status_info">状态信息</string>
+    <string name="home_selinux_status">SELinux 状态</string>
+    <string name="selinux_enforcing">强制执行</string>
+    <string name="selinux_permissive">宽容模式</string>
+    <string name="selinux_unknown">未知</string>
+    <string name="home_active_slot">活动槽位</string>
+    <string name="home_s2_pool">Stage-2 页池</string>
+    <string name="home_s2_pool_val">%1$d / %2$d 页</string>
+    <string name="home_watch_status">上下文监听</string>
+    <string name="home_watch_active">已激活 (%1$s)</string>
+    <string name="home_watch_idle">空闲</string>
+
+    <!-- Scope -->
+    <string name="scope_search_placeholder">搜索应用</string>
+    <string name="scope_menu_enforce">白名单隔离</string>
+    <string name="scope_menu_show_system">显示系统应用</string>
+    <string name="scope_menu_only_allowed">仅看已授权</string>
+    <string name="scope_empty">未找到匹配应用</string>
+
+    <!-- Modules -->
+    <string name="modules_search_placeholder">搜索模块</string>
+    <string name="modules_version">版本</string>
+    <string name="modules_author">作者</string>
+    <string name="modules_empty">没有安装模块</string>
+    <string name="modules_search_empty">未找到匹配模块</string>
+    <string name="modules_menu_install_path">按路径安装</string>
+    <string name="modules_menu_reseed">恢复内置模块</string>
+    <string name="modules_path_dialog_title">按路径安装</string>
+    <string name="modules_path_label">模块路径 (.zip / .ko)</string>
+    <string name="modules_uninstall_title">卸载模块</string>
+    <string name="modules_uninstall_confirm">确定要卸载 %1$s 吗？</string>
+    <string name="modules_installed_toast">已加载：%1$s (#%2$d)</string>
+    <string name="modules_uninstalled_toast">已卸载：%1$s</string>
+    <string name="modules_failed_toast">操作失败：%1$s</string>
+
+    <!-- Settings -->
+    <string name="settings_group_config">配置</string>
+    <string name="settings_autoload_title">开机自动加载</string>
+    <string name="settings_autoload_desc">启动时自动加载已启用的模块</string>
+    <string name="settings_scope_title">白名单隔离</string>
+    <string name="settings_scope_desc">仅允许模块作用于已授权应用</string>
+
+    <string name="settings_group_appearance">外观</string>
+    <string name="settings_floating_bar_title">悬浮底栏</string>
+    <string name="settings_floating_bar_desc">使用居中的悬浮胶囊底栏</string>
+    <string name="settings_dynamic_color_title">动态取色</string>
+    <string name="settings_dynamic_color_desc">跟随系统壁纸主题色</string>
+    <string name="settings_nav_badge_title">底栏角标</string>
+    <string name="settings_nav_badge_desc">显示已授权应用与模块数量</string>
+
+    <string name="settings_group_tools">工具</string>
+    <string name="settings_events_title">事件日志</string>
+    <string name="settings_events_desc">共享环记录 (%1$d)</string>
+    <string name="settings_events_empty">暂无事件记录</string>
+    <string name="settings_poll_ring">拉取</string>
+    <string name="settings_clear_ring">清空</string>
+    <string name="settings_unload_all_title">停用全部模块</string>
+    <string name="settings_unload_all_desc">卸载所有已加载的 EL2 模块</string>
+    <string name="settings_unload_all_confirm">确定要从 EL2 卸载全部活动模块吗？</string>
+    <string name="settings_unload_all_done">已停用全部 EL2 模块</string>
+    <string name="settings_export_btf_title">导出偏移清单</string>
+    <string name="settings_export_btf_desc">保存内核 BTF 与 KCFI JSON</string>
+    <string name="settings_export_done">已导出至 %1$s</string>
+
+    <string name="settings_group_about">关于</string>
+    <string name="settings_about_version">v1.0.0 · Core ABI v%1$d</string>
+    <string name="settings_github_title">GitHub 开源仓库</string>
+    <string name="settings_github_url">https://github.com/kongbai141/RuriHV</string>
+</resources>

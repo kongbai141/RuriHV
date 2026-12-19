@@ -1,0 +1,146 @@
+name: Build GKI Kernel & LKM
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    paths:
+      - ".github/workflows/build-gki.yml"
+      - "kernel/**"
+      - "uapi/**"
+      - "patches/**"
+      - "scripts/**"
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: "AOSP GKI kernel branch or commit"
+        required: false
+        default: "android17-6.18"
+        type: string
+      os_version:
+        description: "GKI boot header OS version"
+        required: false
+        default: "17.0.0"
+        type: string
+      os_patch_level:
+        description: "GKI boot header security patch level (YYYY-MM)"
+        required: false
+        default: "2026-11"
+        type: string
+      boot_only_compat:
+        description: "Disable MODULE_SIG_PROTECT for boot.img-only flashes"
+        required: false
+        default: true
+        type: boolean
+      build_full_gki:
+        description: "Compile full GKI Image + AnyKernel3 + generic boot.img"
+        required: false
+        default: true
+        type: boolean
+  workflow_call:
+    inputs:
+      build_full_gki:
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  build-ddk-lkm:
+    name: Build rurihv.ko (android17-6.18 DDK)
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/ylarod/ddk-min:android17-6.18-20260828
+      options: --privileged
+    steps:
+      - name: Checkout RuriHV
+        uses: actions/checkout@v4
+
+      - name: Configure git safe.directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Build out-of-tree rurihv.ko
+        run: |
+          cd kernel
+          CONFIG_RURIHV=m CONFIG_RURIHV_XOM_S2=y CONFIG_RURIHV_MISCDEV=y CC=clang make -j"$(nproc)"
+          mkdir -p "$GITHUB_WORKSPACE/dist/lkm"
+          cp rurihv.ko "$GITHUB_WORKSPACE/dist/lkm/rurihv-android17-6.18.ko"
+          llvm-strip -d "$GITHUB_WORKSPACE/dist/lkm/rurihv-android17-6.18.ko"
+          ls -lh "$GITHUB_WORKSPACE/dist/lkm/rurihv-android17-6.18.ko"
+
+      - name: Upload DDK LKM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RuriHV-LKM-android17-6.18
+          path: dist/lkm/rurihv-android17-6.18.ko
+
+  build-gki-image:
+    name: Build Standard GKI Image & AnyKernel3
+    if: ${{ inputs.build_full_gki == true }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential cpio curl flex git kmod libelf-dev libssl-dev lz4 python3 rsync unzip zip
+
+      - name: Checkout RuriHV
+        uses: actions/checkout@v4
+
+      - name: Fetch AOSP GKI Toolchain (Clang + Rust + Bindgen) & mkbootimg
+        run: |
+          mkdir -p "$RUNNER_TEMP/aosp-tools"
+          cd "$RUNNER_TEMP/aosp-tools"
+          git clone --depth=1 https://android.googlesource.com/platform/system/tools/mkbootimg
+          git clone --depth=1 https://android.googlesource.com/platform/external/avb
+          # Fetch AOSP prebuilt Clang, Rust, clang-tools (bindgen), and build-tools matching android17-6.18
+          CLANG_REV="clang-r584948c"
+          RUST_REV="1.91.1.p3"
+          mkdir -p clang rust clang-tools build-tools
+          curl -fL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/${CLANG_REV}.tar.gz" | tar -xz -C clang
+          curl -fL "https://android.googlesource.com/platform/prebuilts/rust/+archive/refs/heads/main/linux-x86/${RUST_REV}.tar.gz" | tar -xz -C rust
+          curl -fL "https://android.googlesource.com/kernel/prebuilts/build-tools/+archive/refs/heads/main/linux-x86.tar.gz" | tar -xz -C build-tools
+          curl -fL "https://android.googlesource.com/platform/prebuilts/clang-tools/+archive/refs/heads/main/linux-x86.tar.gz" | tar -xz -C clang-tools
+          ln -sf "$RUNNER_TEMP/aosp-tools/mkbootimg/mkbootimg.py" "$RUNNER_TEMP/aosp-tools/build-tools/bin/mkbootimg"
+          ln -sf "$RUNNER_TEMP/aosp-tools/avb/avbtool.py" "$RUNNER_TEMP/aosp-tools/build-tools/bin/avbtool"
+          chmod +x "$RUNNER_TEMP/aosp-tools/mkbootimg/mkbootimg.py" "$RUNNER_TEMP/aosp-tools/avb/avbtool.py"
+          echo "$RUNNER_TEMP/aosp-tools/clang/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/aosp-tools/rust/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/aosp-tools/clang-tools/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/aosp-tools/build-tools/bin" >> "$GITHUB_PATH"
+          echo "LIBCLANG_PATH=$RUNNER_TEMP/aosp-tools/clang-tools/lib64" >> "$GITHUB_ENV"
+          echo "RUST_LIB_SRC=$RUNNER_TEMP/aosp-tools/rust/lib/rustlib/src/rust/library" >> "$GITHUB_ENV"
+
+      - name: Build GKI Kernel, AnyKernel3 & Generic Boot Images
+        run: |
+          EXTRA_FLAGS=""
+          if [ "${{ inputs.boot_only_compat }}" = "true" ]; then
+            EXTRA_FLAGS="--boot-only-compat"
+          fi
+          bash ./scripts/build_gki.sh \
+            --clone \
+            --branch "${{ inputs.kernel_branch || 'android17-6.18' }}" \
+            --os-version "${{ inputs.os_version || '17.0.0' }}" \
+            --os-patch-level "${{ inputs.os_patch_level || '2026-11' }}" \
+            --out-dir "$GITHUB_WORKSPACE/dist/gki" \
+            --pack-anykernel \
+            --pack-bootimg \
+            $EXTRA_FLAGS
+
+      - name: Upload GKI Kernel Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: RuriHV-GKI-android17-6.18
+          path: |
+            dist/gki/Image
+            dist/gki/Image.gz
+            dist/gki/Image.lz4
+            dist/gki/RuriHV-GKI-*.zip
+            dist/gki/boot-*.img
+            dist/gki/SHA256SUMS
