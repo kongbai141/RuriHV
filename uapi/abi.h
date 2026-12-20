@@ -29,21 +29,60 @@ typedef long long          __s64;
 #define RURIHV_PRCTL_OPTION      0x52555249UL
 
 enum rurihv_prctl_subcmd {
-    RURIHV_PR_INIT_KEY     = 1,  /* arg3 = const __u8 *key32 */
-    RURIHV_PR_CORE_INFO    = 2,  /* arg3 = struct rurihv_core_info *out_info */
-    RURIHV_PR_DRAIN_EVENTS = 3,  /* arg3 = struct rurihv_event *buf, arg4 = max_items, arg5 = __u64 *out_dropped */
-    RURIHV_PR_WAIT_EVENT   = 4,  /* arg3 = timeout_ms, returns pending count */
-    RURIHV_PR_RESOLVE_MOD  = 5,  /* arg3 = struct rurihv_mod_query *query */
-    RURIHV_PR_EL2_INSMOD   = 6,  /* arg3 = struct rurihv_el2_insmod_req *req */
-    RURIHV_PR_EL2_RMMOD    = 7,  /* arg3 = __u32 mod_id */
-    RURIHV_PR_EL2_LSMOD    = 8,  /* arg3 = struct rurihv_el2_mod_info *buf, arg4 = max_items */
-    RURIHV_PR_EL2_MOD_CALL = 9,  /* arg3 = struct rurihv_el2_mod_call *call */
-    RURIHV_PR_SET_SCOPE    = 10, /* arg3 = const __u32 *uids, arg4 = count (0 = clear/unrestricted) */
+    RURIHV_PR_INIT_KEY         = 1,  /* arg3 = const __u8 *key32 */
+    RURIHV_PR_CORE_INFO        = 2,  /* arg3 = struct rurihv_core_info *out_info */
+    RURIHV_PR_DRAIN_EVENTS     = 3,  /* arg3 = struct rurihv_event *buf, arg4 = max_items, arg5 = __u64 *out_dropped */
+    RURIHV_PR_WAIT_EVENT       = 4,  /* arg3 = timeout_ms, returns pending count */
+    RURIHV_PR_RESOLVE_MOD      = 5,  /* arg3 = struct rurihv_mod_query *query */
+    RURIHV_PR_EL2_INSMOD       = 6,  /* arg3 = struct rurihv_el2_insmod_req *req */
+    RURIHV_PR_EL2_RMMOD        = 7,  /* arg3 = __u32 mod_id */
+    RURIHV_PR_EL2_LSMOD        = 8,  /* arg3 = struct rurihv_el2_mod_info *buf, arg4 = max_items */
+    RURIHV_PR_EL2_MOD_CALL     = 9,  /* arg3 = struct rurihv_el2_mod_call *call */
+    RURIHV_PR_SET_SCOPE        = 10, /* arg3 = const __u32 *uids, arg4 = count (0 = clear/unrestricted) */
+    RURIHV_PR_SYNC_BOOT_BUNDLE = 11, /* arg3 = const void *bundle, arg4 = byte_len */
+    RURIHV_PR_BOOT_GUARD       = 12, /* arg3 = enum rurihv_boot_guard_cmd */
 };
 
-#define RURIHV_MAX_EL2_MODS      16U
-#define RURIHV_MAX_EL2_MOD_PAGES 256U
-#define RURIHV_MAX_SCOPE_UIDS    64U
+enum rurihv_boot_guard_cmd {
+    RURIHV_BOOT_CMD_MARK_OK         = 1, /* Reset strike counter to 0 after healthy boot */
+    RURIHV_BOOT_CMD_CLEAR_SAFE      = 2, /* Clear latched safe mode and reset strikes to 0 */
+    RURIHV_BOOT_CMD_GET_STATE       = 3, /* Query (safe_mode << 16) | (boot_ok << 8) | strikes */
+    RURIHV_BOOT_CMD_SIMULATE_STRIKE = 4, /* Increment persistent strike counter for verification */
+};
+
+#define RURIHV_BOOT_MAX_STRIKES      3U
+#define RURIHV_BOOT_BUNDLE_MAGIC     0x52484244U /* 'RHBD' */
+#define RURIHV_BOOT_GUARD_MAGIC      0x52484247U /* 'RHBG' */
+#define RURIHV_BOOT_BUNDLE_MAX_BYTES (4UL * 1024UL * 1024UL)
+
+#define RURIHV_MAX_EL2_MODS       16U
+#define RURIHV_MAX_BUNDLE_ENTRIES 64U
+#define RURIHV_MAX_EL2_MOD_PAGES  256U
+#define RURIHV_MAX_SCOPE_UIDS     64U
+
+/* Entry payload kinds encoded in (entry.flags & 0xFFU) */
+#define RURIHV_BUNDLE_KIND_MASK      0xFFU
+#define RURIHV_BUNDLE_KIND_EL2_KO    0U /* NS-EL2 ELF64 relocatable .ko */
+#define RURIHV_BUNDLE_KIND_SEPOLICY  1U /* Standard module sepolicy.rule text */
+#define RURIHV_BUNDLE_KIND_USERSPACE 2U /* Module ID with post-fs-data.sh / service.sh */
+
+/* Persistent early-boot bundle header written via RURIHV_PR_SYNC_BOOT_BUNDLE (280 bytes) */
+struct rurihv_boot_bundle_hdr {
+    __u32 magic;
+    __u32 version;
+    __u32 autoload_enabled;
+    __u32 scope_enforced;
+    __u32 scope_uid_count;
+    __u32 mod_count;
+    __u32 scope_uids[RURIHV_MAX_SCOPE_UIDS];
+};
+
+/* Per-module entry header inside boot_bundle.bin (72 bytes, followed by image_size ELF bytes) */
+struct rurihv_boot_bundle_entry {
+    char  mod_name[64];
+    __u32 image_size;
+    __u32 flags;
+};
 
 /* NS-EL2 Framework Core telemetry snapshot (64 bytes) */
 struct rurihv_core_info {
@@ -57,7 +96,10 @@ struct rurihv_core_info {
     __u32 scope_uid_count;
     __u64 watch_pgd_pa;
     __u64 dropped_events;
-    __u64 reserved[2];
+    __u32 boot_strikes;
+    __u32 safe_mode;
+    __u32 early_autoloaded;
+    __u32 boot_completed;
 };
 
 /* In-kernel VMA module base lookup request (144 bytes) */

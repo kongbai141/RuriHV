@@ -1,21 +1,127 @@
 package io.rurihv.manager.data
 
 import android.content.Context
+import android.os.UserManager
 import io.rurihv.manager.domain.model.El2LoadedModule
 import io.rurihv.manager.domain.model.InstalledRuriModule
 import io.rurihv.manager.domain.model.ManagedModuleConfig
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.zip.ZipInputStream
 
 class El2ModuleStorage(
     private val context: Context,
     private val json: Json,
 ) {
-    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    val modulesRootDir: File = File(context.filesDir, "modules").apply { mkdirs() }
+    private val deContext: Context = context.createDeviceProtectedStorageContext()
+    private val prefs = deContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val modulesRootDir: File = File(deContext.filesDir, "modules").apply { mkdirs() }
+
+    init {
+        ensureTraversableRootDirs()
+        migrateLegacyCeStorageIfUnlocked()
+    }
+
+    private fun ensureTraversableRootDirs() {
+        runCatching {
+            deContext.dataDir.setExecutable(true, false)
+            deContext.filesDir.setReadable(true, false)
+            deContext.filesDir.setExecutable(true, false)
+            modulesRootDir.setReadable(true, false)
+            modulesRootDir.setExecutable(true, false)
+        }
+    }
+
+    private fun normalizeModuleDirPermissions(modDir: File, modId: String) {
+        runCatching {
+            ensureTraversableRootDirs()
+            val ruriZygiskLib = File(modDir, "lib/arm64-v8a/libzygisk.so")
+            val stdZygiskLib = File(modDir, "zygisk/arm64-v8a.so")
+            if (modId != "ruri_zygisk" && modId != "zygisksu" &&
+                ruriZygiskLib.isFile && !stdZygiskLib.isFile
+            ) {
+                stdZygiskLib.parentFile?.mkdirs()
+                ruriZygiskLib.copyTo(stdZygiskLib, overwrite = true)
+            }
+
+            listOf(
+                "bin/arm64-v8a/dex2oat" to "bin/dex2oat64",
+                "bin/arm64-v8a/liboat_hook.so" to "bin/liboat_hook64.so",
+                "bin/armeabi-v7a/dex2oat" to "bin/dex2oat32",
+                "bin/armeabi-v7a/liboat_hook.so" to "bin/liboat_hook32.so",
+            ).forEach { (srcRel, dstRel) ->
+                val srcFile = File(modDir, srcRel)
+                val dstFile = File(modDir, dstRel)
+                if (srcFile.isFile && !dstFile.isFile) {
+                    dstFile.parentFile?.mkdirs()
+                    srcFile.copyTo(dstFile, overwrite = true)
+                }
+            }
+
+            modDir.walkTopDown().forEach { f ->
+                f.setReadable(true, false)
+                if (f.isDirectory) {
+                    f.setExecutable(true, false)
+                } else {
+                    val rel = f.relativeTo(modDir).invariantSeparatorsPath
+                    val isExec = rel.endsWith(".sh") ||
+                        rel.startsWith("bin/") ||
+                        rel == "daemon" ||
+                        rel == "cli"
+                    if (isExec) {
+                        f.setExecutable(true, false)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun syncDisableMarkers(enabledIds: Set<String>) {
+        runCatching {
+            ensureTraversableRootDirs()
+            modulesRootDir.listFiles()?.filter { it.isDirectory }?.forEach { dir ->
+                val propFile = File(dir, "module.prop")
+                val rawId = if (propFile.isFile) {
+                    parseModuleProp(propFile.readText())["id"] ?: dir.name
+                } else {
+                    dir.name
+                }
+                val id = sanitizeModuleId(rawId)
+                normalizeModuleDirPermissions(dir, id)
+                val disableMarker = File(dir, "disable")
+                if (enabledIds.contains(id)) {
+                    if (disableMarker.exists()) disableMarker.delete()
+                } else {
+                    if (!disableMarker.exists()) disableMarker.writeText("")
+                }
+            }
+        }
+    }
+
+    private fun migrateLegacyCeStorageIfUnlocked() {
+        runCatching {
+            val um = context.getSystemService(UserManager::class.java)
+            if (um != null && !um.isUserUnlocked) return
+            if (prefs.getString(KEY_FRAMEWORK_CFG, null) == null) {
+                deContext.moveSharedPreferencesFrom(context, PREFS_NAME)
+            }
+            val legacyMods = File(context.filesDir, "modules")
+            if (legacyMods.isDirectory) {
+                legacyMods.listFiles()?.forEach { src ->
+                    val dst = File(modulesRootDir, src.name)
+                    if (src.isDirectory && !dst.exists()) {
+                        src.copyRecursively(dst, overwrite = false)
+                        normalizeModuleDirPermissions(dst, sanitizeModuleId(dst.name))
+                    }
+                }
+            }
+        }
+    }
 
     fun loadConfig(): ManagedModuleConfig {
         val raw = prefs.getString(KEY_FRAMEWORK_CFG, null) ?: return ManagedModuleConfig()
@@ -68,7 +174,7 @@ class El2ModuleStorage(
     }
 
     private fun installZipArchive(zipBytes: ByteArray): Result<String> {
-        val stageDir = File(context.cacheDir, "mod_stage_${System.nanoTime()}")
+        val stageDir = File(deContext.cacheDir, "mod_stage_${System.nanoTime()}")
         stageDir.mkdirs()
         try {
             val stageCanon = stageDir.canonicalPath + File.separator
@@ -109,6 +215,7 @@ class El2ModuleStorage(
             if (!stageDir.renameTo(destDir)) {
                 stageDir.copyRecursively(destDir, overwrite = true)
             }
+            normalizeModuleDirPermissions(destDir, modId)
             return Result.success(modId)
         } catch (t: Throwable) {
             return Result.failure(t)
@@ -152,6 +259,7 @@ class El2ModuleStorage(
             webui=false
             """.trimIndent(),
         )
+        normalizeModuleDirPermissions(destDir, modId)
         return Result.success(modId)
     }
 
@@ -234,10 +342,93 @@ class El2ModuleStorage(
         return ko.relativeTo(modDir).invariantSeparatorsPath
     }
 
+    private data class BundleRecord(
+        val modId: String,
+        val kind: Int,
+        val payload: ByteArray,
+    )
+
+    fun buildBootBundleBytes(cfg: ManagedModuleConfig): ByteArray {
+        migrateLegacyCeStorageIfUnlocked()
+        syncDisableMarkers(if (cfg.autoloadOnBoot) cfg.enabledModules else emptySet())
+
+        val scopeList = if (cfg.scopeEnforced) {
+            val base = cfg.authorizedUids.sorted().take(MAX_SCOPE_UIDS)
+            if (base.isEmpty()) listOf(1) else base
+        } else {
+            emptyList()
+        }
+
+        val orderedIds = cfg.enabledModules.sorted().take(MAX_EL2_MODS)
+        val records = mutableListOf<BundleRecord>()
+        if (cfg.autoloadOnBoot) {
+            for (modId in orderedIds) {
+                val modDir = File(modulesRootDir, modId)
+                if (!modDir.isDirectory) continue
+
+                val sepolicyFile = File(modDir, "sepolicy.rule")
+                if (sepolicyFile.isFile) {
+                    val sepBytes = runCatching { sepolicyFile.readBytes() }.getOrNull()
+                    if (sepBytes != null && sepBytes.isNotEmpty() && sepBytes.size <= MAX_SEPOLICY_BYTES) {
+                        records += BundleRecord(modId, BUNDLE_KIND_SEPOLICY, sepBytes)
+                    }
+                }
+
+                val ko = readModuleKoBytes(modId)
+                if (ko != null && ko.size >= 64 && ko.size <= MAX_KO_BYTES) {
+                    records += BundleRecord(modId, BUNDLE_KIND_EL2_KO, ko)
+                }
+
+                val hasLifecycleScript = File(modDir, "post-fs-data.sh").isFile ||
+                    File(modDir, "service.sh").isFile
+                if (hasLifecycleScript) {
+                    records += BundleRecord(modId, BUNDLE_KIND_USERSPACE, ByteArray(0))
+                }
+            }
+        }
+
+        val out = ByteArrayOutputStream()
+        val hdr = ByteBuffer.allocate(280).order(ByteOrder.LITTLE_ENDIAN)
+        hdr.putInt(BOOT_BUNDLE_MAGIC)
+        hdr.putInt(1)
+        hdr.putInt(if (cfg.autoloadOnBoot && records.isNotEmpty()) 1 else 0)
+        hdr.putInt(if (cfg.scopeEnforced) 1 else 0)
+        hdr.putInt(scopeList.size)
+        hdr.putInt(records.size)
+        for (i in 0 until MAX_SCOPE_UIDS) {
+            hdr.putInt(if (i < scopeList.size) scopeList[i] else 0)
+        }
+        out.write(hdr.array())
+
+        for (rec in records) {
+            val ent = ByteBuffer.allocate(72).order(ByteOrder.LITTLE_ENDIAN)
+            val nameBytes = rec.modId.toByteArray(Charsets.UTF_8)
+            val copyLen = minOf(nameBytes.size, 63)
+            val fixedName = ByteArray(64)
+            System.arraycopy(nameBytes, 0, fixedName, 0, copyLen)
+            ent.put(fixedName)
+            ent.putInt(rec.payload.size)
+            ent.putInt(rec.kind)
+            out.write(ent.array())
+            if (rec.payload.isNotEmpty()) {
+                out.write(rec.payload)
+            }
+        }
+        return out.toByteArray()
+    }
+
     companion object {
         private const val PREFS_NAME = "rurihv_framework_prefs"
         private const val KEY_FRAMEWORK_CFG = "framework_cfg_v2"
         private const val CURRENT_SEED_VERSION = 2
+        private const val BOOT_BUNDLE_MAGIC = 0x52484244
+        private const val MAX_SCOPE_UIDS = 64
+        private const val MAX_EL2_MODS = 16
+        private const val MAX_KO_BYTES = 1024 * 1024
+        private const val MAX_SEPOLICY_BYTES = 256 * 1024
+        private const val BUNDLE_KIND_EL2_KO = 0
+        private const val BUNDLE_KIND_SEPOLICY = 1
+        private const val BUNDLE_KIND_USERSPACE = 2
 
         fun parseModuleProp(content: String): Map<String, String> {
             val out = LinkedHashMap<String, String>()

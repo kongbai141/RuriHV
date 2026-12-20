@@ -21,7 +21,8 @@ A modular **ARMv9-A Non-Secure EL2 (`NS-EL2`)** hypervisor extension framework f
    - Targeted `PGD` / cold-start `UID` task-switch notification (`register_ctx_switch_hook`) with zero idle trap overhead.
    - Register & `4032`-byte bidirectional shared-page RPC (`register_call_hook` / `RURIHV_PR_EL2_MOD_CALL`), 64-page Stage-2 page pool, 256-slot lock-free SPSC event ring, and cycle-accurate `CNTVOFF_EL2` compensation.
 3. **Node-less `prctl` Transport & App Scope**: Communicates under stock `SELinux Enforcing` via `prctl(0x52555249)` (`'RURI'`) without exposing `/dev` or `sysfs` nodes, backed by an in-kernel UID allowlist (`Scope`).
-4. **Compose Manager, WebUI Host & Static CLI**: Material 3 Jetpack Compose Manager (`io.rurihv.manager`) with `window.rurihv` WebUI module panels, paired with a zero-dependency static ARM64 CLI (`rurictl`).
+4. **Rootless Early-Boot Autoloader & 3-Strike Anti-Brick Watchdog**: Persists enabled NS-EL2 `.ko` modules, `sepolicy.rule`, and optional companion lifecycle stages (`post-fs-data.sh` / `service.sh`) from the non-root Direct-Boot Manager prior to primary `zygote` execution — with automatic **Safe Mode** latch (`safe_mode = 1`, disabling all modules) after **3 consecutive failed boot attempts**.
+5. **Compose Manager, WebUI Host & Static CLI**: Material 3 Jetpack Compose Manager (`io.rurihv.manager`) with `window.rurihv` WebUI module panels, paired with a zero-dependency static ARM64 CLI (`rurictl`).
 
 ---
 

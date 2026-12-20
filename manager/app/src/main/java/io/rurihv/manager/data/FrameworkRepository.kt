@@ -41,14 +41,34 @@ class FrameworkRepository(
 
     init {
         applicationScope.launch {
-            val cfg = moduleStorage.ensureBuiltinsSeeded()
+            var cfg = moduleStorage.ensureBuiltinsSeeded()
+            val initialCore = queryCoreInfoInternal()
+            if (initialCore.safeMode && cfg.enabledModules.isNotEmpty()) {
+                cfg = cfg.copy(enabledModules = emptySet())
+                moduleStorage.saveConfig(cfg)
+            }
             _config.value = cfg
             pushScopeToKernel(cfg)
-            if (cfg.autoloadOnBoot) {
-                syncEnabledModulesToEl2Internal(cfg)
+            if (!initialCore.safeMode) {
+                if (cfg.autoloadOnBoot) {
+                    syncEnabledModulesToEl2Internal(cfg)
+                }
+                nativeBridge.bootGuardCtl(RuriHvNative.BOOT_CMD_MARK_OK)
             }
+            persistBootBundleToKernel(cfg)
             refreshAll()
         }
+    }
+
+    private fun queryCoreInfoInternal(): CoreFrameworkInfo {
+        val rawCore = nativeBridge.coreInfoJson()
+        return runCatching { json.decodeFromString<CoreFrameworkInfo>(rawCore) }
+            .getOrDefault(CoreFrameworkInfo())
+    }
+
+    private fun persistBootBundleToKernel(cfg: ManagedModuleConfig) {
+        val bundle = runCatching { moduleStorage.buildBootBundleBytes(cfg) }.getOrNull() ?: return
+        nativeBridge.syncBootBundle(bundle)
     }
 
     private fun pushScopeToKernel(cfg: ManagedModuleConfig) {
@@ -80,24 +100,46 @@ class FrameworkRepository(
     }
 
     suspend fun syncEnabledModulesOnBoot() = withContext(Dispatchers.IO) {
-        val cfg = moduleStorage.ensureBuiltinsSeeded()
+        var cfg = moduleStorage.ensureBuiltinsSeeded()
+        val info = queryCoreInfoInternal()
+        if (info.safeMode) {
+            if (cfg.enabledModules.isNotEmpty()) {
+                cfg = cfg.copy(enabledModules = emptySet())
+                moduleStorage.saveConfig(cfg)
+            }
+            _config.value = cfg
+            persistBootBundleToKernel(cfg)
+            refreshAll()
+            return@withContext
+        }
         _config.value = cfg
         pushScopeToKernel(cfg)
         if (cfg.autoloadOnBoot) {
             syncEnabledModulesToEl2Internal(cfg)
         }
+        nativeBridge.bootGuardCtl(RuriHvNative.BOOT_CMD_MARK_OK)
+        persistBootBundleToKernel(cfg)
+        refreshAll()
+    }
+
+    suspend fun clearSafeMode() = withContext(Dispatchers.IO) {
+        nativeBridge.bootGuardCtl(RuriHvNative.BOOT_CMD_CLEAR_SAFE)
+        persistBootBundleToKernel(moduleStorage.loadConfig())
         refreshAll()
     }
 
     suspend fun refreshAll() = withContext(Dispatchers.IO) {
-        val rawCore = nativeBridge.coreInfoJson()
-        val parsedCore = runCatching { json.decodeFromString<CoreFrameworkInfo>(rawCore) }
-            .getOrDefault(CoreFrameworkInfo())
+        val parsedCore = queryCoreInfoInternal()
         _coreInfo.value = parsedCore
 
         val liveList = decodeLiveEl2List()
         _el2Modules.value = liveList
-        val cfg = moduleStorage.loadConfig()
+        var cfg = moduleStorage.loadConfig()
+        if (parsedCore.safeMode && cfg.enabledModules.isNotEmpty()) {
+            cfg = cfg.copy(enabledModules = emptySet())
+            moduleStorage.saveConfig(cfg)
+            persistBootBundleToKernel(cfg)
+        }
         _config.value = cfg
         _installedModules.value = moduleStorage.listInstalledModules(cfg, liveList)
     }
@@ -106,6 +148,10 @@ class FrameworkRepository(
         withContext(Dispatchers.IO) {
             val installedId = moduleStorage.installPackageBytes(fileName, bytes)
                 .getOrElse { return@withContext Result.failure(it) }
+
+            if (_coreInfo.value.safeMode) {
+                nativeBridge.bootGuardCtl(RuriHvNative.BOOT_CMD_CLEAR_SAFE)
+            }
 
             // Hot-reload into NS-EL2 immediately upon install
             val currentLive = decodeLiveEl2List().firstOrNull { it.modName == installedId }
@@ -123,6 +169,7 @@ class FrameworkRepository(
                     it.copy(enabledModules = it.enabledModules + installedId)
                 }
                 moduleStorage.saveConfig(updated)
+                persistBootBundleToKernel(updated)
             }
             refreshAll()
             Result.success(insRes)
@@ -140,6 +187,9 @@ class FrameworkRepository(
         withContext(Dispatchers.IO) {
             val cfg = moduleStorage.loadConfig()
             if (enabled) {
+                if (_coreInfo.value.safeMode) {
+                    nativeBridge.bootGuardCtl(RuriHvNative.BOOT_CMD_CLEAR_SAFE)
+                }
                 val koBytes = moduleStorage.readModuleKoBytes(modId)
                     ?: return@withContext El2InsmodResult(
                         ok = false,
@@ -149,15 +199,19 @@ class FrameworkRepository(
                 val raw = nativeBridge.el2InsmodJson(modId, koBytes)
                 val res = runCatching { json.decodeFromString<El2InsmodResult>(raw) }
                     .getOrElse { El2InsmodResult(ok = false, rc = -22, error = raw) }
-                if (res.ok) {
-                    moduleStorage.saveConfig(cfg.copy(enabledModules = cfg.enabledModules + modId))
+                if (res.ok || res.rc == -17) {
+                    val updated = cfg.copy(enabledModules = cfg.enabledModules + modId)
+                    moduleStorage.saveConfig(updated)
+                    persistBootBundleToKernel(updated)
                 }
                 refreshAll()
                 res
             } else {
                 val live = decodeLiveEl2List().firstOrNull { it.modName == modId }
                 val rc = if (live != null) nativeBridge.el2Rmmod(live.modId) else 0
-                moduleStorage.saveConfig(cfg.copy(enabledModules = cfg.enabledModules - modId))
+                val updated = cfg.copy(enabledModules = cfg.enabledModules - modId)
+                moduleStorage.saveConfig(updated)
+                persistBootBundleToKernel(updated)
                 refreshAll()
                 El2InsmodResult(ok = rc == 0, rc = rc)
             }
@@ -170,12 +224,15 @@ class FrameworkRepository(
         }
         moduleStorage.uninstallModuleDir(modId)
         val cfg = moduleStorage.loadConfig()
-        moduleStorage.saveConfig(cfg.copy(enabledModules = cfg.enabledModules - modId))
+        val updated = cfg.copy(enabledModules = cfg.enabledModules - modId)
+        moduleStorage.saveConfig(updated)
+        persistBootBundleToKernel(updated)
         refreshAll()
     }
 
     suspend fun reseedBuiltins() = withContext(Dispatchers.IO) {
         moduleStorage.seedBundledAssets()
+        persistBootBundleToKernel(moduleStorage.loadConfig())
         refreshAll()
     }
 
@@ -183,7 +240,9 @@ class FrameworkRepository(
         val live = decodeLiveEl2List()
         live.forEach { nativeBridge.el2Rmmod(it.modId) }
         val cfg = moduleStorage.loadConfig()
-        moduleStorage.saveConfig(cfg.copy(enabledModules = emptySet()))
+        val updated = cfg.copy(enabledModules = emptySet())
+        moduleStorage.saveConfig(updated)
+        persistBootBundleToKernel(updated)
         refreshAll()
     }
 
@@ -191,12 +250,14 @@ class FrameworkRepository(
         val updated = moduleStorage.loadConfig().copy(autoloadOnBoot = enabled)
         moduleStorage.saveConfig(updated)
         _config.value = updated
+        persistBootBundleToKernel(updated)
     }
 
     suspend fun setScopeEnforced(enforced: Boolean) = withContext(Dispatchers.IO) {
         val updated = moduleStorage.loadConfig().copy(scopeEnforced = enforced)
         moduleStorage.saveConfig(updated)
         pushScopeToKernel(updated)
+        persistBootBundleToKernel(updated)
         refreshAll()
     }
 
@@ -206,6 +267,7 @@ class FrameworkRepository(
         val updated = cur.copy(authorizedUids = nextSet)
         moduleStorage.saveConfig(updated)
         pushScopeToKernel(updated)
+        persistBootBundleToKernel(updated)
         refreshAll()
     }
 

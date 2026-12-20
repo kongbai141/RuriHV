@@ -7,6 +7,7 @@ import io.rurihv.manager.data.RuriHvNative
 import io.rurihv.manager.data.BtfProfileStore
 import io.rurihv.manager.domain.usecase.CallEl2ModuleUseCase
 import io.rurihv.manager.domain.usecase.ClearRingEventsUseCase
+import io.rurihv.manager.domain.usecase.ClearSafeModeUseCase
 import io.rurihv.manager.domain.usecase.ExportBtfBundleUseCase
 import io.rurihv.manager.domain.usecase.GetVerifiedBtfSummaryUseCase
 import io.rurihv.manager.domain.usecase.InstallModuleBytesUseCase
@@ -80,6 +81,7 @@ val repositoryModule = module {
 val useCaseModule = module {
     factoryOf(::ObserveCoreInfoUseCase)
     factoryOf(::RefreshFrameworkUseCase)
+    factoryOf(::ClearSafeModeUseCase)
     factoryOf(::ObserveInstalledModulesUseCase)
     factoryOf(::ObserveEl2ModulesUseCase)
     factoryOf(::ObserveFrameworkConfigUseCase)

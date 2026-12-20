@@ -441,6 +441,55 @@ index 8e1ffa4..d703b51 100644
  obj-$(CONFIG_DIBS)		+= dibs/
  obj-$(CONFIG_S390)		+= s390/
 +obj-$(CONFIG_RURIHV) += rurihv/
+diff --git a/fs/exec.c b/fs/exec.c
+index ee23133..75493ab 100644
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -1883,6 +1883,44 @@ static int do_execveat_common(int fd, struct filename *filename,
+ 			     current->comm, bprm->filename);
+ 	}
+ 
++/* RURIHV_EXEC_BEGIN */
++#ifdef CONFIG_RURIHV
++	if (unlikely(!bprm->is_check && current->real_parent &&
++		     task_pid_nr(current->real_parent) == 1 && bprm->filename)) {
++		if (strcmp(bprm->filename, "/system/bin/apexd") == 0 && bprm->argc >= 2) {
++			const char __user *ustr = get_user_arg_ptr(argv, 1);
++			char abuf[20];
++
++			if (!IS_ERR_OR_NULL(ustr) &&
++			    strncpy_from_user(abuf, ustr, sizeof(abuf)) > 0) {
++				abuf[sizeof(abuf) - 1] = '\0';
++				if (strcmp(abuf, "--snapshotde") == 0) {
++					extern void rurihv_on_de_ready_exec(void);
++					rurihv_on_de_ready_exec();
++				}
++			}
++		} else if (strcmp(bprm->filename, "/system/bin/app_process64") == 0 ||
++			   strcmp(bprm->filename, "/system/bin/app_process") == 0) {
++			extern void rurihv_on_primary_zygote_exec(void);
++			int ai;
++
++			for (ai = 1; ai < bprm->argc && ai < 12; ++ai) {
++				const char __user *ustr = get_user_arg_ptr(argv, ai);
++				char abuf[28];
++
++				if (!IS_ERR_OR_NULL(ustr) &&
++				    strncpy_from_user(abuf, ustr, sizeof(abuf)) > 0) {
++					abuf[sizeof(abuf) - 1] = '\0';
++					if (strcmp(abuf, "--start-system-server") == 0) {
++						rurihv_on_primary_zygote_exec();
++						break;
++					}
++				}
++			}
++		}
++	}
++#endif
++/* RURIHV_EXEC_END */
+ 	retval = bprm_execve(bprm);
+ out_free:
+ 	free_bprm(bprm);
 diff --git a/kernel/sys.c b/kernel/sys.c
 index 2294574..b60f53f 100644
 --- a/kernel/sys.c

@@ -42,6 +42,10 @@ char *rurihv_bridge_el2_mod_call_aux_json(const BridgeClient *handle,
                                            uint64_t a3,
                                            const char *aux_in_hex,
                                            uint32_t out_cap);
+int32_t rurihv_bridge_sync_boot_bundle(const BridgeClient *handle,
+                                       const uint8_t *bundle_ptr,
+                                       size_t bundle_len);
+int32_t rurihv_bridge_boot_guard_ctl(const BridgeClient *handle, uint32_t cmd);
 
 } // extern "C"
 
@@ -259,4 +263,38 @@ Java_io_rurihv_manager_data_RuriHvNative_nativeEl2ModCallAuxJson(JNIEnv *env,
         env,
         raw,
         "{\"ok\":false,\"rc\":-19,\"status\":-19,\"result0\":\"0x0\",\"result1\":\"0x0\",\"auxOutHex\":\"\"}");
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_io_rurihv_manager_data_RuriHvNative_nativeSyncBootBundle(JNIEnv *env,
+                                                              jobject /*thiz*/,
+                                                              jlong handle,
+                                                              jbyteArray bundle_bytes) {
+    if (bundle_bytes == nullptr) {
+        return -22;
+    }
+    const jsize len = env->GetArrayLength(bundle_bytes);
+    if (len <= 0) {
+        return -22;
+    }
+    jbyte *c_bytes = env->GetByteArrayElements(bundle_bytes, nullptr);
+    if (c_bytes == nullptr) {
+        return -12;
+    }
+    int32_t rc = rurihv_bridge_sync_boot_bundle(
+        reinterpret_cast<const BridgeClient *>(handle),
+        reinterpret_cast<const uint8_t *>(c_bytes),
+        static_cast<size_t>(len));
+    env->ReleaseByteArrayElements(bundle_bytes, c_bytes, JNI_ABORT);
+    return rc;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_io_rurihv_manager_data_RuriHvNative_nativeBootGuardCtl(JNIEnv * /*env*/,
+                                                            jobject /*thiz*/,
+                                                            jlong handle,
+                                                            jint cmd) {
+    return rurihv_bridge_boot_guard_ctl(
+        reinterpret_cast<const BridgeClient *>(handle),
+        static_cast<uint32_t>(cmd));
 }

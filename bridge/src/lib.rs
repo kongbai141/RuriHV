@@ -77,7 +77,10 @@ impl SessionCore {
                 scope_uid_count: scope_uids.len() as u32,
                 watch_pgd_pa: 0,
                 dropped_events: 0,
-                reserved: [0; 2],
+                boot_strikes: 0,
+                safe_mode: 0,
+                early_autoloaded: 0,
+                boot_completed: 1,
             },
         }
     }
@@ -214,6 +217,20 @@ impl SessionCore {
             Backend::Sim { .. } => Vec::new(),
         }
     }
+
+    fn sync_boot_bundle(&self, bundle: &[u8]) -> Result<(), i32> {
+        match &self.backend {
+            Backend::Hardware(hw) => hw.sync_boot_bundle(bundle),
+            Backend::Sim { .. } => Ok(()),
+        }
+    }
+
+    fn boot_guard_ctl(&self, cmd: u32) -> Result<i32, i32> {
+        match &self.backend {
+            Backend::Hardware(hw) => hw.boot_guard_ctl(cmd),
+            Backend::Sim { .. } => Ok(0),
+        }
+    }
 }
 
 pub struct BridgeClient {
@@ -303,7 +320,7 @@ pub unsafe extern "C" fn rurihv_bridge_core_info_json(handle: *const BridgeClien
     let info = guard.core_info();
     let mode = if hw { "el2_core" } else { "loopback_sim" };
     let json = format!(
-        "{{\"abiVersion\":{},\"hardwareBacked\":{},\"transportMode\":\"{}\",\"activeModules\":{},\"donatedPages\":{},\"s2PoolUsed\":{},\"s2PoolTotal\":{},\"watchActive\":{},\"watchColdUid\":{},\"scopeUidCount\":{},\"watchPgdPa\":\"0x{:x}\",\"droppedEvents\":{}}}",
+        "{{\"abiVersion\":{},\"hardwareBacked\":{},\"transportMode\":\"{}\",\"activeModules\":{},\"donatedPages\":{},\"s2PoolUsed\":{},\"s2PoolTotal\":{},\"watchActive\":{},\"watchColdUid\":{},\"scopeUidCount\":{},\"watchPgdPa\":\"0x{:x}\",\"droppedEvents\":{},\"bootStrikes\":{},\"safeMode\":{},\"earlyAutoloaded\":{},\"bootCompleted\":{}}}",
         info.abi_version,
         hw,
         mode,
@@ -315,7 +332,11 @@ pub unsafe extern "C" fn rurihv_bridge_core_info_json(handle: *const BridgeClien
         info.watch_cold_uid,
         info.scope_uid_count,
         info.watch_pgd_pa,
-        info.dropped_events
+        info.dropped_events,
+        info.boot_strikes,
+        info.safe_mode != 0,
+        info.early_autoloaded,
+        info.boot_completed != 0
     );
     CString::new(json)
         .map(CString::into_raw)
@@ -598,6 +619,38 @@ pub unsafe extern "C" fn rurihv_bridge_el2_mod_call_aux_json(
     CString::new(json)
         .map(CString::into_raw)
         .unwrap_or(core::ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rurihv_bridge_sync_boot_bundle(
+    handle: *const BridgeClient,
+    bundle_ptr: *const u8,
+    bundle_len: usize,
+) -> i32 {
+    let Some(client) = handle.as_ref() else {
+        return -22;
+    };
+    if bundle_ptr.is_null() || bundle_len == 0 {
+        return -22;
+    }
+    let slice = std::slice::from_raw_parts(bundle_ptr, bundle_len);
+    let guard = client.inner.lock().unwrap();
+    guard.sync_boot_bundle(slice).err().unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rurihv_bridge_boot_guard_ctl(
+    handle: *const BridgeClient,
+    cmd: u32,
+) -> i32 {
+    let Some(client) = handle.as_ref() else {
+        return -22;
+    };
+    let guard = client.inner.lock().unwrap();
+    match guard.boot_guard_ctl(cmd) {
+        Ok(v) => v,
+        Err(e) => e,
+    }
 }
 
 #[cfg(test)]

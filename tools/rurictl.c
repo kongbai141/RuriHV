@@ -94,6 +94,11 @@ static int cmd_info(void)
     printf("watch_cold_uid : %u\n", info.watch_cold_uid);
     printf("scope_uids     : %u\n", info.scope_uid_count);
     printf("dropped_events : %llu\n", (unsigned long long)info.dropped_events);
+    printf("boot_strikes   : %u / %u\n", info.boot_strikes, RURIHV_BOOT_MAX_STRIKES);
+    printf("safe_mode      : %u%s\n", info.safe_mode,
+           info.safe_mode ? " (AUTO-DISABLED AFTER 3 BOOT FAILURES)" : "");
+    printf("early_autoload : %u module(s)\n", info.early_autoloaded);
+    printf("boot_completed : %u\n", info.boot_completed);
     return 0;
 }
 
@@ -373,6 +378,18 @@ static int cmd_events(int argc, char **argv)
     return 0;
 }
 
+static int cmd_boot_guard(unsigned long gcmd, const char *label)
+{
+    long rc = ruri_prctl(RURIHV_PR_BOOT_GUARD, gcmd, 0, 0);
+    if (rc < 0) {
+        fprintf(stderr, "RURIHV_PR_BOOT_GUARD(%s) failed: %ld (%s)\n",
+                label, rc, strerror((int)-rc));
+        return 1;
+    }
+    printf("boot_guard(%s): ok (rc=%ld)\n", label, rc);
+    return 0;
+}
+
 static void usage(void)
 {
     fprintf(stderr,
@@ -386,6 +403,9 @@ static void usage(void)
             "  call <mod_id> <cmd> [a0] [a1] [a2] [a3] [--aux hex]  Invoke module on_call RPC\n"
             "  resolve <pid> <module.so>                            Resolve user VMA base in kernel\n"
             "  scope <clear | uid1 [uid2 ...]>                      Configure framework UID scope\n"
+            "  boot-ok                                              Mark current boot healthy (reset strikes)\n"
+            "  clear-safemode                                       Clear latched 3-strike safe mode\n"
+            "  simulate-strike                                      Increment boot failure strike counter\n"
             "  events [-f]                                          Drain or follow EL2 ring events\n");
 }
 
@@ -413,6 +433,12 @@ int main(int argc, char **argv)
         return cmd_resolve(sub_argc, sub_argv);
     if (strcmp(sub, "scope") == 0)
         return cmd_scope(sub_argc, sub_argv);
+    if (strcmp(sub, "boot-ok") == 0)
+        return cmd_boot_guard(RURIHV_BOOT_CMD_MARK_OK, "mark_ok");
+    if (strcmp(sub, "clear-safemode") == 0)
+        return cmd_boot_guard(RURIHV_BOOT_CMD_CLEAR_SAFE, "clear_safe");
+    if (strcmp(sub, "simulate-strike") == 0)
+        return cmd_boot_guard(RURIHV_BOOT_CMD_SIMULATE_STRIKE, "simulate_strike");
     if (strcmp(sub, "events") == 0)
         return cmd_events(sub_argc, sub_argv);
 

@@ -17,9 +17,11 @@ This document defines the architecture, invariants, build commands, and cross-la
 
 | Path | Layer | Responsibility |
 | :--- | :--- | :--- |
-| `uapi/abi.h` | EL0 / EL1 / EL2 | Binary transport ABI (`RURIHV_PRCTL_OPTION = 0x52555249UL`, subcommands `1..10`, fixed-size C structs with `_Static_assert` sizes, optional `/dev/rurihv` ioctl envelope). |
+| `uapi/abi.h` | EL0 / EL1 / EL2 | Binary transport ABI (`RURIHV_PRCTL_OPTION = 0x52555249UL`, subcommands `1..12`, boot bundle / 3-strike guard ABI, fixed-size C structs with `_Static_assert` sizes, optional `/dev/rurihv` ioctl envelope). |
 | `uapi/el2_module.h` | NS-EL2 SDK | Module runtime ABI (`RURIHV_EL2_MOD_ABI_VERSION = 2U`, `struct rurihv_el2_mod_api`, hook typedefs, `el2_mod_init` / `el2_mod_exit` signatures). |
 | `kernel/rurihv_drv.c` | EL1 Kernel | `sys_prctl` supercall multiplexer, owner UID binding, UID scope allowlist, SPSC ring draining, in-kernel VMA base resolver, targeted task-switch filter, and pKVM HVC bootstrap. |
+| `kernel/rurihv_boot_guard.h` | EL1 Kernel | Rootless early-boot `.ko` + companion stage autoloader (`fs/exec.c` DE-ready & primary `zygote` hooks) and 3-consecutive-boot-failure Safe Mode watchdog. |
+| `kernel/rurihv_sepolicy.h` | EL1 Kernel | In-kernel module `sepolicy.rule` applier (`type`, `typeattribute`, `permissive`, `allow`, `dontaudit`) for GKI 6.18 `selinux_state.policy`. |
 | `kernel/rurihv_el2_loader.h` | EL1 Kernel | In-kernel `ELF64 ET_REL` section bucketing (`EXEC` / `RO` / `RW`), `R_AARCH64_*` relocator, PLT veneer & `BTI C` entry stub emitter, and `TTBR0_EL2` page donation. |
 | `kernel/rurihv_el2_glue.c` | NS-EL2 Core | Hypervisor runtime (`kvm_nvhe.o` `.hyp.text`): dynamic module VA/page mapping, BTI landing-pad validation, KCFI-exempt inline-asm module dispatch, Stage-2 pool, and `CNTVOFF_EL2` services. |
 | `kernel/pkvm_offsets.h` | NS-EL2 Core | BTF-verified `struct pkvm_module_ops` byte offsets and raw `u32` Clang KCFI type hashes for `android17-6.18`. |

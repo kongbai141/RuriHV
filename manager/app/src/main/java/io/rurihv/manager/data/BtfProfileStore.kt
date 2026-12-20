@@ -9,7 +9,8 @@ class BtfProfileStore(
     @Suppress("UNUSED_PARAMETER") json: Json,
 ) {
     fun writeVerifiedBtfBundleFile(): String {
-        val outFile = File(context.filesDir, "rurihv_btf_bundle.json")
+        val storageCtx = context.createDeviceProtectedStorageContext()
+        val outFile = File(storageCtx.filesDir, "rurihv_btf_bundle.json")
         val content = """
             {
               "kmiBaseline": "android17-6.18",

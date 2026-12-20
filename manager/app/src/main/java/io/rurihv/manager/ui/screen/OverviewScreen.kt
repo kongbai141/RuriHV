@@ -140,6 +140,22 @@ fun OverviewScreen(
         ) {
             Spacer(modifier = Modifier.height(4.dp))
 
+            if (coreInfo.safeMode) {
+                SettingsBaseWidget(
+                    icon = Icons.TwoTone.Warning,
+                    iconSize = 18.dp,
+                    isError = true,
+                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                    title = stringResource(R.string.home_safemode_title),
+                    description = stringResource(
+                        R.string.home_safemode_desc,
+                        coreInfo.bootStrikes,
+                    ),
+                    onClick = viewModel::clearSafeMode,
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+            }
+
             // Hero StatusCard (BakaSU style)
             if (coreInfo.hardwareBacked) {
                 SettingsBaseWidget(
@@ -248,6 +264,23 @@ fun OverviewScreen(
                             coreInfo.s2PoolUsed,
                             coreInfo.s2PoolTotal,
                         ),
+                    )
+                }
+                item(key = "st_boot_guard") {
+                    val guardText = if (coreInfo.safeMode) {
+                        stringResource(R.string.home_boot_guard_safe, coreInfo.bootStrikes)
+                    } else {
+                        stringResource(
+                            R.string.home_boot_guard_ok,
+                            coreInfo.earlyAutoloaded,
+                            coreInfo.bootStrikes,
+                        )
+                    }
+                    SettingsBaseWidget(
+                        icon = if (coreInfo.safeMode) Icons.TwoTone.Warning else Icons.TwoTone.TaskAlt,
+                        title = stringResource(R.string.home_boot_guard_title),
+                        description = guardText,
+                        onClick = if (coreInfo.safeMode) viewModel::clearSafeMode else null,
                     )
                 }
                 item(key = "st_watch") {

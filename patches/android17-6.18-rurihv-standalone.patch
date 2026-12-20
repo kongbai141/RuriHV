@@ -443,10 +443,10 @@ index 8e1ffa4..d703b51 100644
 +obj-$(CONFIG_RURIHV) += rurihv/
 diff --git a/drivers/rurihv/.bundled/uapi/abi.h b/drivers/rurihv/.bundled/uapi/abi.h
 new file mode 100644
-index 0000000..cebd56a
+index 0000000..42911bc
 --- /dev/null
 +++ b/drivers/rurihv/.bundled/uapi/abi.h
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,210 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef RURIHV_UAPI_ABI_H
 +#define RURIHV_UAPI_ABI_H
@@ -478,21 +478,60 @@ index 0000000..cebd56a
 +#define RURIHV_PRCTL_OPTION      0x52555249UL
 +
 +enum rurihv_prctl_subcmd {
-+    RURIHV_PR_INIT_KEY     = 1,  /* arg3 = const __u8 *key32 */
-+    RURIHV_PR_CORE_INFO    = 2,  /* arg3 = struct rurihv_core_info *out_info */
-+    RURIHV_PR_DRAIN_EVENTS = 3,  /* arg3 = struct rurihv_event *buf, arg4 = max_items, arg5 = __u64 *out_dropped */
-+    RURIHV_PR_WAIT_EVENT   = 4,  /* arg3 = timeout_ms, returns pending count */
-+    RURIHV_PR_RESOLVE_MOD  = 5,  /* arg3 = struct rurihv_mod_query *query */
-+    RURIHV_PR_EL2_INSMOD   = 6,  /* arg3 = struct rurihv_el2_insmod_req *req */
-+    RURIHV_PR_EL2_RMMOD    = 7,  /* arg3 = __u32 mod_id */
-+    RURIHV_PR_EL2_LSMOD    = 8,  /* arg3 = struct rurihv_el2_mod_info *buf, arg4 = max_items */
-+    RURIHV_PR_EL2_MOD_CALL = 9,  /* arg3 = struct rurihv_el2_mod_call *call */
-+    RURIHV_PR_SET_SCOPE    = 10, /* arg3 = const __u32 *uids, arg4 = count (0 = clear/unrestricted) */
++    RURIHV_PR_INIT_KEY         = 1,  /* arg3 = const __u8 *key32 */
++    RURIHV_PR_CORE_INFO        = 2,  /* arg3 = struct rurihv_core_info *out_info */
++    RURIHV_PR_DRAIN_EVENTS     = 3,  /* arg3 = struct rurihv_event *buf, arg4 = max_items, arg5 = __u64 *out_dropped */
++    RURIHV_PR_WAIT_EVENT       = 4,  /* arg3 = timeout_ms, returns pending count */
++    RURIHV_PR_RESOLVE_MOD      = 5,  /* arg3 = struct rurihv_mod_query *query */
++    RURIHV_PR_EL2_INSMOD       = 6,  /* arg3 = struct rurihv_el2_insmod_req *req */
++    RURIHV_PR_EL2_RMMOD        = 7,  /* arg3 = __u32 mod_id */
++    RURIHV_PR_EL2_LSMOD        = 8,  /* arg3 = struct rurihv_el2_mod_info *buf, arg4 = max_items */
++    RURIHV_PR_EL2_MOD_CALL     = 9,  /* arg3 = struct rurihv_el2_mod_call *call */
++    RURIHV_PR_SET_SCOPE        = 10, /* arg3 = const __u32 *uids, arg4 = count (0 = clear/unrestricted) */
++    RURIHV_PR_SYNC_BOOT_BUNDLE = 11, /* arg3 = const void *bundle, arg4 = byte_len */
++    RURIHV_PR_BOOT_GUARD       = 12, /* arg3 = enum rurihv_boot_guard_cmd */
 +};
 +
-+#define RURIHV_MAX_EL2_MODS      16U
-+#define RURIHV_MAX_EL2_MOD_PAGES 256U
-+#define RURIHV_MAX_SCOPE_UIDS    64U
++enum rurihv_boot_guard_cmd {
++    RURIHV_BOOT_CMD_MARK_OK         = 1, /* Reset strike counter to 0 after healthy boot */
++    RURIHV_BOOT_CMD_CLEAR_SAFE      = 2, /* Clear latched safe mode and reset strikes to 0 */
++    RURIHV_BOOT_CMD_GET_STATE       = 3, /* Query (safe_mode << 16) | (boot_ok << 8) | strikes */
++    RURIHV_BOOT_CMD_SIMULATE_STRIKE = 4, /* Increment persistent strike counter for verification */
++};
++
++#define RURIHV_BOOT_MAX_STRIKES      3U
++#define RURIHV_BOOT_BUNDLE_MAGIC     0x52484244U /* 'RHBD' */
++#define RURIHV_BOOT_GUARD_MAGIC      0x52484247U /* 'RHBG' */
++#define RURIHV_BOOT_BUNDLE_MAX_BYTES (4UL * 1024UL * 1024UL)
++
++#define RURIHV_MAX_EL2_MODS       16U
++#define RURIHV_MAX_BUNDLE_ENTRIES 64U
++#define RURIHV_MAX_EL2_MOD_PAGES  256U
++#define RURIHV_MAX_SCOPE_UIDS     64U
++
++/* Entry payload kinds encoded in (entry.flags & 0xFFU) */
++#define RURIHV_BUNDLE_KIND_MASK      0xFFU
++#define RURIHV_BUNDLE_KIND_EL2_KO    0U /* NS-EL2 ELF64 relocatable .ko */
++#define RURIHV_BUNDLE_KIND_SEPOLICY  1U /* Standard module sepolicy.rule text */
++#define RURIHV_BUNDLE_KIND_USERSPACE 2U /* Module ID with post-fs-data.sh / service.sh */
++
++/* Persistent early-boot bundle header written via RURIHV_PR_SYNC_BOOT_BUNDLE (280 bytes) */
++struct rurihv_boot_bundle_hdr {
++    __u32 magic;
++    __u32 version;
++    __u32 autoload_enabled;
++    __u32 scope_enforced;
++    __u32 scope_uid_count;
++    __u32 mod_count;
++    __u32 scope_uids[RURIHV_MAX_SCOPE_UIDS];
++};
++
++/* Per-module entry header inside boot_bundle.bin (72 bytes, followed by image_size ELF bytes) */
++struct rurihv_boot_bundle_entry {
++    char  mod_name[64];
++    __u32 image_size;
++    __u32 flags;
++};
 +
 +/* NS-EL2 Framework Core telemetry snapshot (64 bytes) */
 +struct rurihv_core_info {
@@ -506,7 +545,10 @@ index 0000000..cebd56a
 +    __u32 scope_uid_count;
 +    __u64 watch_pgd_pa;
 +    __u64 dropped_events;
-+    __u64 reserved[2];
++    __u32 boot_strikes;
++    __u32 safe_mode;
++    __u32 early_autoloaded;
++    __u32 boot_completed;
 +};
 +
 +/* In-kernel VMA module base lookup request (144 bytes) */
@@ -762,10 +804,10 @@ index 0000000..129388e
 +#endif /* RURIHV_UAPI_EL2_MODULE_H */
 diff --git a/drivers/rurihv/Kbuild b/drivers/rurihv/Kbuild
 new file mode 100644
-index 0000000..3333457
+index 0000000..859a5fc
 --- /dev/null
 +++ b/drivers/rurihv/Kbuild
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,43 @@
 +# SPDX-License-Identifier: GPL-2.0-only
 +
 +RURIHV_DRV_DIR := $(realpath $(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
@@ -788,6 +830,7 @@ index 0000000..3333457
 +endif
 +
 +ifeq ($(RURIHV_BUILD_MODE),y)
++ccflags-y += -I$(srctree)/security/selinux -I$(srctree)/security/selinux/include
 +# Built-in GKI 2.0 mode: verify setup.sh / standalone patch hooks at compile time.
 +ifneq ($(shell grep -q -F "rurihv_handle_prctl" $(srctree)/kernel/sys.c 2>/dev/null; echo $$?),0)
 +$(error RuriHV prctl hook missing in kernel/sys.c! Apply patches/android17-6.18-gki-hooks.patch or run kernel/setup.sh)
@@ -1263,12 +1306,628 @@ index 0000000..83b9ea2
 +#define RURIHV_KCFI_CB_DYNAMIC_HVC              0x878c2790U
 +
 +#endif /* RURIHV_KERNEL_PKVM_OFFSETS_H */
+diff --git a/drivers/rurihv/rurihv_boot_guard.h b/drivers/rurihv/rurihv_boot_guard.h
+new file mode 100644
+index 0000000..b980c6f
+--- /dev/null
++++ b/drivers/rurihv/rurihv_boot_guard.h
+@@ -0,0 +1,610 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * RuriHV Rootless Early-Boot Module Autoloader & 3-Strike Anti-Brick Watchdog
++ * (`kernel/rurihv_boot_guard.h`, included by `kernel/rurihv_drv.c`).
++ *
++ * Loads enabled NS-EL2 `.ko` modules, applies module `sepolicy.rule`, and runs
++ * optional module companion lifecycle scripts (`post-fs-data.sh` / `service.sh`)
++ * without KernelSU / Magisk / `/data/adb`, while automatically engaging Safe
++ * Mode (disabling all modules) after 3 consecutive failed boot attempts.
++ */
++#ifndef RURIHV_DRIVER_BOOT_GUARD_H
++#define RURIHV_DRIVER_BOOT_GUARD_H
++
++#include <linux/workqueue.h>
++
++#define RURIHV_BOOT_GUARD_PATH    "/data/unencrypted/.rurihv_boot_guard"
++#define RURIHV_BOOT_BUNDLE_PATH   "/data/unencrypted/.rurihv_boot_bundle"
++#define RURIHV_SEPOLICY_MAX_BYTES (256UL * 1024UL)
++#define RURIHV_SERVICE_DELAY_MS   100UL
++#define RURIHV_AUTO_OK_DELAY_MS   75000UL
++
++struct rurihv_boot_guard_disk {
++    __u32 magic;
++    __u32 strike_count;
++    __u32 safe_mode_latched;
++    __u32 last_mod_count;
++};
++
++static DEFINE_MUTEX(g_boot_io_lock);
++
++static const struct cred *rurihv_get_init_cred_ref(void)
++{
++    struct pid *pid1;
++    struct task_struct *init_tsk;
++    const struct cred *icred = NULL;
++
++    pid1 = find_get_pid(1);
++    if (!pid1)
++        return NULL;
++    init_tsk = get_pid_task(pid1, PIDTYPE_PID);
++    put_pid(pid1);
++    if (!init_tsk)
++        return NULL;
++
++    icred = get_task_cred(init_tsk);
++    put_task_struct(init_tsk);
++    return icred;
++}
++
++#include "rurihv_sepolicy.h"
++
++static bool rurihv_is_safe_mod_id(const char *s)
++{
++    size_t i;
++
++    if (!s || !s[0] || s[0] == '.')
++        return false;
++    for (i = 0; i < 63 && s[i]; ++i) {
++        char c = s[i];
++        if (!((c >= 'a' && c <= 'z') ||
++              (c >= 'A' && c <= 'Z') ||
++              (c >= '0' && c <= '9') ||
++              c == '_' || c == '.' || c == '-'))
++            return false;
++    }
++    return s[i] == '\0';
++}
++
++static int rurihv_read_disk_file(const char *path, void *dst, size_t max_len, size_t *out_read)
++{
++    const struct cred *icred, *old_cred;
++    struct file *filp;
++    loff_t pos = 0;
++    ssize_t n;
++
++    if (out_read)
++        *out_read = 0UL;
++
++    icred = rurihv_get_init_cred_ref();
++    if (!icred)
++        return -ESRCH;
++
++    old_cred = override_creds(icred);
++    filp = filp_open(path, O_RDONLY | O_LARGEFILE, 0);
++    if (IS_ERR(filp)) {
++        int err = (int)PTR_ERR(filp);
++        revert_creds(old_cred);
++        put_cred(icred);
++        return err;
++    }
++
++    n = kernel_read(filp, dst, max_len, &pos);
++    filp_close(filp, NULL);
++    revert_creds(old_cred);
++    put_cred(icred);
++
++    if (n < 0)
++        return (int)n;
++    if (out_read)
++        *out_read = (size_t)n;
++    return 0;
++}
++
++static int rurihv_write_disk_file_sync(const char *path, const void *src, size_t len)
++{
++    const struct cred *icred, *old_cred;
++    struct file *filp;
++    loff_t pos = 0;
++    ssize_t n;
++    int fsync_rc;
++
++    icred = rurihv_get_init_cred_ref();
++    if (!icred)
++        return -ESRCH;
++
++    old_cred = override_creds(icred);
++    filp = filp_open(path, O_WRONLY | O_CREAT | O_TRUNC | O_LARGEFILE, 0600);
++    if (IS_ERR(filp)) {
++        int err = (int)PTR_ERR(filp);
++        revert_creds(old_cred);
++        put_cred(icred);
++        return err;
++    }
++
++    n = kernel_write(filp, src, len, &pos);
++    fsync_rc = vfs_fsync(filp, 0);
++    filp_close(filp, NULL);
++    revert_creds(old_cred);
++    put_cred(icred);
++
++    if (n < 0)
++        return (int)n;
++    if ((size_t)n != len)
++        return -EIO;
++    return fsync_rc;
++}
++
++static void rurihv_read_guard_locked(struct rurihv_boot_guard_disk *out)
++{
++    size_t got = 0UL;
++
++    memset(out, 0, sizeof(*out));
++    if (rurihv_read_disk_file(RURIHV_BOOT_GUARD_PATH, out, sizeof(*out), &got) != 0 ||
++        got != sizeof(*out) ||
++        out->magic != RURIHV_BOOT_GUARD_MAGIC) {
++        memset(out, 0, sizeof(*out));
++        out->magic = RURIHV_BOOT_GUARD_MAGIC;
++    }
++}
++
++static int rurihv_write_guard_locked(const struct rurihv_boot_guard_disk *in)
++{
++    return rurihv_write_disk_file_sync(RURIHV_BOOT_GUARD_PATH, in, sizeof(*in));
++}
++
++static void rurihv_unload_all_el2_mods(void)
++{
++    __u32 ids[RURIHV_MAX_EL2_MODS];
++    __u32 count = 0U, i;
++
++    mutex_lock(&g_drv.lock);
++    for (i = 0; i < RURIHV_MAX_EL2_MODS; ++i) {
++        if (g_el1_mods[i].active && g_el1_mods[i].mod_id != 0U)
++            ids[count++] = g_el1_mods[i].mod_id;
++    }
++    mutex_unlock(&g_drv.lock);
++
++    for (i = 0; i < count; ++i)
++        (void)rurihv_el2_rmmod(ids[i]);
++}
++
++static int rurihv_validate_boot_bundle(const u8 *buf, size_t len)
++{
++    const struct rurihv_boot_bundle_hdr *hdr;
++    size_t off;
++    __u32 i, ko_cnt = 0U;
++
++    if (!buf || len < sizeof(*hdr) || len > RURIHV_BOOT_BUNDLE_MAX_BYTES)
++        return -EINVAL;
++
++    hdr = (const struct rurihv_boot_bundle_hdr *)buf;
++    if (hdr->magic != RURIHV_BOOT_BUNDLE_MAGIC || hdr->version != 1U)
++        return -EINVAL;
++    if (hdr->scope_uid_count > RURIHV_MAX_SCOPE_UIDS ||
++        hdr->mod_count > RURIHV_MAX_BUNDLE_ENTRIES)
++        return -EINVAL;
++
++    off = sizeof(*hdr);
++    for (i = 0; i < hdr->mod_count; ++i) {
++        struct rurihv_boot_bundle_entry ent;
++        __u32 kind;
++
++        if (len - off < sizeof(ent))
++            return -EINVAL;
++        memcpy(&ent, buf + off, sizeof(ent));
++        off += sizeof(ent);
++
++        ent.mod_name[sizeof(ent.mod_name) - 1] = '\0';
++        if (!rurihv_is_safe_mod_id(ent.mod_name))
++            return -EINVAL;
++
++        if (len - off < (size_t)ent.image_size)
++            return -EINVAL;
++
++        kind = ent.flags & RURIHV_BUNDLE_KIND_MASK;
++        if (kind == RURIHV_BUNDLE_KIND_EL2_KO) {
++            if (ent.image_size < sizeof(Elf64_Ehdr) ||
++                ent.image_size > RURIHV_EL2_MAX_IMAGE_BYTES ||
++                ++ko_cnt > RURIHV_MAX_EL2_MODS)
++                return -EINVAL;
++        } else if (kind == RURIHV_BUNDLE_KIND_SEPOLICY) {
++            if (ent.image_size == 0U || ent.image_size > RURIHV_SEPOLICY_MAX_BYTES)
++                return -EINVAL;
++        } else if (kind == RURIHV_BUNDLE_KIND_USERSPACE) {
++            if (ent.image_size > 256U)
++                return -EINVAL;
++        } else {
++            return -EINVAL;
++        }
++        off += (size_t)ent.image_size;
++    }
++    if (off != len)
++        return -EINVAL;
++    return 0;
++}
++
++static void rurihv_apply_bundle_sepolicy(const u8 *buf)
++{
++    const struct rurihv_boot_bundle_hdr *hdr =
++        (const struct rurihv_boot_bundle_hdr *)buf;
++    size_t off = sizeof(*hdr);
++    bool has_userspace = false;
++    __u32 i;
++
++    if (hdr->autoload_enabled == 0U || READ_ONCE(g_drv.safe_mode) != 0U)
++        return;
++
++    for (i = 0; i < hdr->mod_count; ++i) {
++        struct rurihv_boot_bundle_entry ent;
++        __u32 kind;
++
++        memcpy(&ent, buf + off, sizeof(ent));
++        off += sizeof(ent);
++        kind = ent.flags & RURIHV_BUNDLE_KIND_MASK;
++
++        if (kind == RURIHV_BUNDLE_KIND_USERSPACE)
++            has_userspace = true;
++        else if (kind == RURIHV_BUNDLE_KIND_SEPOLICY)
++            (void)rurihv_sepolicy_apply_text((const char *)(buf + off),
++                                             (size_t)ent.image_size,
++                                             true);
++        off += (size_t)ent.image_size;
++    }
++
++    if (has_userspace)
++        (void)rurihv_sepolicy_apply_text(NULL, 0, true);
++}
++
++static long rurihv_sync_boot_bundle(const void __user *ubuf, size_t len)
++{
++    u8 *kbuf;
++    int rc;
++
++    if (!ubuf || len < sizeof(struct rurihv_boot_bundle_hdr) ||
++        len > RURIHV_BOOT_BUNDLE_MAX_BYTES)
++        return -EINVAL;
++
++    kbuf = (u8 *)vmalloc(len);
++    if (!kbuf)
++        return -ENOMEM;
++
++    if (copy_from_user(kbuf, ubuf, len)) {
++        vfree(kbuf);
++        return -EFAULT;
++    }
++
++    rc = rurihv_validate_boot_bundle(kbuf, len);
++    if (rc == 0) {
++        mutex_lock(&g_boot_io_lock);
++        rc = rurihv_write_disk_file_sync(RURIHV_BOOT_BUNDLE_PATH, kbuf, len);
++        mutex_unlock(&g_boot_io_lock);
++        if (rc == 0 && READ_ONCE(g_drv.safe_mode) == 0U)
++            rurihv_apply_bundle_sepolicy(kbuf);
++    }
++
++    vfree(kbuf);
++    return rc;
++}
++
++static long rurihv_boot_guard_ctl(unsigned long cmd)
++{
++    struct rurihv_boot_guard_disk guard;
++    long rc = 0;
++
++    mutex_lock(&g_boot_io_lock);
++    rurihv_read_guard_locked(&guard);
++
++    switch (cmd) {
++    case RURIHV_BOOT_CMD_MARK_OK:
++        guard.strike_count = 0U;
++        rc = rurihv_write_guard_locked(&guard);
++        if (rc == 0) {
++            WRITE_ONCE(g_drv.boot_strikes, 0U);
++            WRITE_ONCE(g_drv.boot_completed, 1U);
++        }
++        break;
++
++    case RURIHV_BOOT_CMD_CLEAR_SAFE:
++        guard.strike_count = 0U;
++        guard.safe_mode_latched = 0U;
++        rc = rurihv_write_guard_locked(&guard);
++        if (rc == 0) {
++            WRITE_ONCE(g_drv.boot_strikes, 0U);
++            WRITE_ONCE(g_drv.safe_mode, 0U);
++        }
++        break;
++
++    case RURIHV_BOOT_CMD_GET_STATE:
++        WRITE_ONCE(g_drv.boot_strikes, guard.strike_count);
++        if (guard.safe_mode_latched != 0U)
++            WRITE_ONCE(g_drv.safe_mode, 1U);
++        rc = (long)(((READ_ONCE(g_drv.safe_mode) & 0xFFU) << 16) |
++                    ((READ_ONCE(g_drv.boot_completed) & 0xFFU) << 8) |
++                    (guard.strike_count & 0xFFU));
++        break;
++
++    case RURIHV_BOOT_CMD_SIMULATE_STRIKE:
++        guard.strike_count++;
++        if (guard.strike_count >= RURIHV_BOOT_MAX_STRIKES)
++            guard.safe_mode_latched = 1U;
++        rc = rurihv_write_guard_locked(&guard);
++        if (rc == 0) {
++            WRITE_ONCE(g_drv.boot_strikes, guard.strike_count);
++            if (guard.safe_mode_latched != 0U)
++                WRITE_ONCE(g_drv.safe_mode, 1U);
++            rc = (long)guard.strike_count;
++        }
++        break;
++
++    default:
++        rc = -EINVAL;
++        break;
++    }
++
++    mutex_unlock(&g_boot_io_lock);
++    return rc;
++}
++
++#ifndef MODULE
++static bool g_rurihv_de_phase_done;
++static __u32 g_rurihv_zygote_starts;
++static char g_rurihv_us_mods[RURIHV_MAX_EL2_MODS][64];
++static __u32 g_rurihv_us_mod_cnt;
++
++static bool rurihv_is_system_server_alive(void)
++{
++    struct task_struct *p;
++    bool found = false;
++
++    rcu_read_lock();
++    for_each_process(p) {
++        if (__kuid_val(task_uid(p)) == 1000U &&
++            strncmp(p->comm, "system_server", TASK_COMM_LEN) == 0) {
++            found = true;
++            break;
++        }
++    }
++    rcu_read_unlock();
++    return found;
++}
++
++static void rurihv_service_stage_work_fn(struct work_struct *work)
++{
++    char mods[RURIHV_MAX_EL2_MODS][64];
++    __u32 cnt, i;
++
++    (void)work;
++    if (READ_ONCE(g_drv.safe_mode) != 0U)
++        return;
++
++    mutex_lock(&g_boot_io_lock);
++    cnt = g_rurihv_us_mod_cnt;
++    if (cnt > RURIHV_MAX_EL2_MODS)
++        cnt = RURIHV_MAX_EL2_MODS;
++    memcpy(mods, g_rurihv_us_mods, (size_t)cnt * sizeof(mods[0]));
++    mutex_unlock(&g_boot_io_lock);
++
++    for (i = 0; i < cnt; ++i)
++        (void)rurihv_run_module_script(mods[i], "service.sh", true);
++}
++
++static void rurihv_boot_health_work_fn(struct work_struct *work)
++{
++    (void)work;
++    if (READ_ONCE(g_drv.boot_completed) != 0U || READ_ONCE(g_drv.safe_mode) != 0U)
++        return;
++    if (!rurihv_is_system_server_alive())
++        return;
++    if (rurihv_boot_guard_ctl(RURIHV_BOOT_CMD_MARK_OK) == 0)
++        pr_info("rurihv: system_server healthy - boot strike counter reset to 0\n");
++}
++
++static DECLARE_DELAYED_WORK(g_rurihv_service_stage_work, rurihv_service_stage_work_fn);
++static DECLARE_DELAYED_WORK(g_rurihv_boot_health_work, rurihv_boot_health_work_fn);
++
++/*
++ * Phase 1 (DE storage unlocked, prior to primary `zygote` fork):
++ * Triggered once on `/system/bin/apexd --snapshotde` (or lazily on the first
++ * primary `zygote` exec if `apexd --snapshotde` was skipped).
++ *
++ * Evaluates the 3-strike Anti-Brick Watchdog FIRST (`vfs_fsync` persisted prior
++ * to any `.ko` / `sepolicy.rule` / `post-fs-data.sh` execution).
++ */
++static void rurihv_run_early_autoload_once(void)
++{
++    struct rurihv_boot_guard_disk guard;
++    const struct rurihv_boot_bundle_hdr *hdr;
++    char post_mods[RURIHV_MAX_EL2_MODS][64];
++    __u32 post_cnt = 0U;
++    u8 *buf = NULL;
++    size_t got = 0UL, off;
++    __u32 i, loaded = 0U;
++
++    if (!READ_ONCE(g_drv.ready))
++        return;
++
++    mutex_lock(&g_boot_io_lock);
++    if (g_rurihv_de_phase_done) {
++        mutex_unlock(&g_boot_io_lock);
++        return;
++    }
++    g_rurihv_de_phase_done = true;
++
++    rurihv_read_guard_locked(&guard);
++    WRITE_ONCE(g_drv.boot_strikes, guard.strike_count);
++    if (guard.safe_mode_latched != 0U)
++        WRITE_ONCE(g_drv.safe_mode, 1U);
++
++    buf = (u8 *)vmalloc(RURIHV_BOOT_BUNDLE_MAX_BYTES);
++    if (!buf) {
++        mutex_unlock(&g_boot_io_lock);
++        return;
++    }
++
++    if (rurihv_read_disk_file(RURIHV_BOOT_BUNDLE_PATH,
++                              buf,
++                              RURIHV_BOOT_BUNDLE_MAX_BYTES,
++                              &got) != 0 ||
++        rurihv_validate_boot_bundle(buf, got) != 0) {
++        mutex_unlock(&g_boot_io_lock);
++        vfree(buf);
++        return;
++    }
++
++    hdr = (const struct rurihv_boot_bundle_hdr *)buf;
++    if (hdr->autoload_enabled == 0U || hdr->mod_count == 0U) {
++        mutex_unlock(&g_boot_io_lock);
++        vfree(buf);
++        return;
++    }
++
++    if (guard.safe_mode_latched != 0U || guard.strike_count >= RURIHV_BOOT_MAX_STRIKES) {
++        guard.safe_mode_latched = 1U;
++        (void)rurihv_write_guard_locked(&guard);
++        WRITE_ONCE(g_drv.safe_mode, 1U);
++        WRITE_ONCE(g_drv.boot_strikes, guard.strike_count);
++        g_rurihv_us_mod_cnt = 0U;
++        mutex_unlock(&g_boot_io_lock);
++
++        rurihv_unload_all_el2_mods();
++        pr_warn("rurihv: SAFE MODE engaged (%u/%u consecutive boot failures) - all modules auto-disabled\n",
++                guard.strike_count, RURIHV_BOOT_MAX_STRIKES);
++        vfree(buf);
++        return;
++    }
++
++    if (READ_ONCE(g_drv.boot_completed) == 0U) {
++        guard.strike_count++;
++        guard.last_mod_count = hdr->mod_count;
++        (void)rurihv_write_guard_locked(&guard);
++        WRITE_ONCE(g_drv.boot_strikes, guard.strike_count);
++    }
++    g_rurihv_us_mod_cnt = 0U;
++    mutex_unlock(&g_boot_io_lock);
++
++    mutex_lock(&g_drv.lock);
++    if (g_drv.cfg_virt) {
++        memset(g_drv.cfg_virt->scope_uids, 0, sizeof(g_drv.cfg_virt->scope_uids));
++        if (hdr->scope_enforced != 0U && hdr->scope_uid_count > 0U) {
++            memcpy(g_drv.cfg_virt->scope_uids,
++                   hdr->scope_uids,
++                   (size_t)hdr->scope_uid_count * sizeof(__u32));
++            smp_wmb();
++            g_drv.cfg_virt->scope_uid_count = hdr->scope_uid_count;
++        } else {
++            smp_wmb();
++            g_drv.cfg_virt->scope_uid_count = 0U;
++        }
++    }
++    mutex_unlock(&g_drv.lock);
++
++    /* 1. Apply enabled modules' sepolicy.rule entries */
++    rurihv_apply_bundle_sepolicy(buf);
++
++    /* 2. Load enabled NS-EL2 .ko entries and record user-space companion modules */
++    off = sizeof(*hdr);
++    for (i = 0; i < hdr->mod_count; ++i) {
++        struct rurihv_boot_bundle_entry ent;
++        __u32 kind;
++
++        memcpy(&ent, buf + off, sizeof(ent));
++        off += sizeof(ent);
++        ent.mod_name[sizeof(ent.mod_name) - 1] = '\0';
++        kind = ent.flags & RURIHV_BUNDLE_KIND_MASK;
++
++        if (kind == RURIHV_BUNDLE_KIND_EL2_KO) {
++            struct rurihv_el2_insmod_req req;
++            long irc;
++
++            memset(&req, 0, sizeof(req));
++            strscpy(req.mod_name, ent.mod_name, sizeof(req.mod_name));
++            req.image_size = ent.image_size;
++            req.flags = 0U;
++
++            irc = rurihv_el2_insmod_kernel(&req, buf + off, (size_t)ent.image_size);
++            if (irc == 0 || irc == -EEXIST) {
++                loaded++;
++                pr_info("rurihv: early-boot loaded EL2 module '%s' (id=%u, pages=%u)\n",
++                        req.mod_name, req.out_mod_id, req.out_nr_pages);
++            } else {
++                pr_warn("rurihv: early-boot failed to load '%s': %ld (%s)\n",
++                        req.mod_name, irc, req.out_err_msg);
++            }
++        } else if (kind == RURIHV_BUNDLE_KIND_USERSPACE) {
++            if (post_cnt < RURIHV_MAX_EL2_MODS)
++                strscpy(post_mods[post_cnt++], ent.mod_name, sizeof(post_mods[0]));
++        }
++
++        off += (size_t)ent.image_size;
++    }
++
++    WRITE_ONCE(g_drv.early_autoloaded, loaded);
++    vfree(buf);
++
++    mutex_lock(&g_boot_io_lock);
++    g_rurihv_us_mod_cnt = post_cnt;
++    if (post_cnt > 0U)
++        memcpy(g_rurihv_us_mods, post_mods, (size_t)post_cnt * sizeof(post_mods[0]));
++    mutex_unlock(&g_boot_io_lock);
++
++    /* 3. Execute enabled modules' post-fs-data.sh prior to primary zygote spawn */
++    for (i = 0; i < post_cnt; ++i)
++        (void)rurihv_run_module_script(post_mods[i], "post-fs-data.sh", true);
++}
++
++void rurihv_on_de_ready_exec(void);
++void rurihv_on_de_ready_exec(void)
++{
++    rurihv_run_early_autoload_once();
++}
++
++void rurihv_on_primary_zygote_exec(void)
++{
++    struct rurihv_boot_guard_disk guard;
++    __u32 zstart;
++
++    if (!READ_ONCE(g_drv.ready))
++        return;
++
++    cancel_delayed_work_sync(&g_rurihv_service_stage_work);
++    cancel_delayed_work_sync(&g_rurihv_boot_health_work);
++
++    /* Fallback if apexd --snapshotde did not fire before first zygote start */
++    rurihv_run_early_autoload_once();
++
++    mutex_lock(&g_boot_io_lock);
++    zstart = ++g_rurihv_zygote_starts;
++    if (zstart > 1U && READ_ONCE(g_drv.boot_completed) == 0U &&
++        READ_ONCE(g_drv.safe_mode) == 0U) {
++        /* User-space zygote crashed and restarted before boot completed! */
++        rurihv_read_guard_locked(&guard);
++        if (guard.strike_count >= RURIHV_BOOT_MAX_STRIKES) {
++            guard.safe_mode_latched = 1U;
++            (void)rurihv_write_guard_locked(&guard);
++            WRITE_ONCE(g_drv.safe_mode, 1U);
++            WRITE_ONCE(g_drv.boot_strikes, guard.strike_count);
++            g_rurihv_us_mod_cnt = 0U;
++            mutex_unlock(&g_boot_io_lock);
++
++            rurihv_unload_all_el2_mods();
++            pr_warn("rurihv: SAFE MODE engaged on zygote crash-loop (%u/%u failures) - all modules auto-disabled\n",
++                    guard.strike_count, RURIHV_BOOT_MAX_STRIKES);
++            return;
++        }
++        guard.strike_count++;
++        (void)rurihv_write_guard_locked(&guard);
++        WRITE_ONCE(g_drv.boot_strikes, guard.strike_count);
++    }
++    mutex_unlock(&g_boot_io_lock);
++
++    if (READ_ONCE(g_drv.safe_mode) == 0U) {
++        schedule_delayed_work(&g_rurihv_service_stage_work,
++                              msecs_to_jiffies(RURIHV_SERVICE_DELAY_MS));
++        schedule_delayed_work(&g_rurihv_boot_health_work,
++                              msecs_to_jiffies(RURIHV_AUTO_OK_DELAY_MS));
++    }
++}
++#endif /* !MODULE */
++
++#endif /* RURIHV_DRIVER_BOOT_GUARD_H */
 diff --git a/drivers/rurihv/rurihv_drv.c b/drivers/rurihv/rurihv_drv.c
 new file mode 100644
-index 0000000..959372b
+index 0000000..994ba0c
 --- /dev/null
 +++ b/drivers/rurihv/rurihv_drv.c
-@@ -0,0 +1,798 @@
+@@ -0,0 +1,810 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * RuriHV Pure NS-EL2 Hypervisor Framework EL1 Companion Driver (`kernel/rurihv_drv.c`).
@@ -1338,6 +1997,7 @@ index 0000000..959372b
 +extern const struct pkvm_module_ops kvm_nvhe_sym(module_ops);
 +bool rurihv_watch_active;
 +void rurihv_on_task_switch(struct task_struct *prev, struct task_struct *next);
++void rurihv_on_primary_zygote_exec(void);
 +#endif
 +int rurihv_handle_prctl(int option,
 +                         unsigned long arg2,
@@ -1366,6 +2026,10 @@ index 0000000..959372b
 +    unsigned long target_pgd_pa;
 +    uid_t cold_watch_uid;
 +    __u32 last_watch_sync_seq;
++    __u32 boot_strikes;
++    __u32 safe_mode;
++    __u32 early_autoloaded;
++    __u32 boot_completed;
 +};
 +
 +static struct rurihv_drv_state g_drv = {
@@ -1647,6 +2311,7 @@ index 0000000..959372b
 +}
 +
 +#include "rurihv_el2_loader.h"
++#include "rurihv_boot_guard.h"
 +
 +int rurihv_handle_prctl(int option,
 +                         unsigned long arg2,
@@ -1750,6 +2415,12 @@ index 0000000..959372b
 +        return 1;
 +    case RURIHV_PR_SET_SCOPE:
 +        *out_ret = rurihv_set_scope_uids((const __u32 __user *)arg3, (size_t)arg4);
++        return 1;
++    case RURIHV_PR_SYNC_BOOT_BUNDLE:
++        *out_ret = rurihv_sync_boot_bundle((const void __user *)arg3, (size_t)arg4);
++        return 1;
++    case RURIHV_PR_BOOT_GUARD:
++        *out_ret = rurihv_boot_guard_ctl(arg3);
 +        return 1;
 +    default:
 +        *out_ret = -EINVAL;
@@ -3867,10 +4538,10 @@ index 0000000..4d1ea4c
 +}
 diff --git a/drivers/rurihv/rurihv_el2_loader.h b/drivers/rurihv/rurihv_el2_loader.h
 new file mode 100644
-index 0000000..bd42cca
+index 0000000..5848e53
 --- /dev/null
 +++ b/drivers/rurihv/rurihv_el2_loader.h
-@@ -0,0 +1,1344 @@
+@@ -0,0 +1,1384 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * RuriHV Pure NS-EL2 Dynamic `.ko` / `.o` ELF64 Relocator, Page Donator & RPC Dispatcher
@@ -4430,12 +5101,12 @@ index 0000000..bd42cca
 +    struct rurihv_plt_entry plts[RURIHV_EL2_MAX_EXT_PLT];
 +};
 +
-+static long rurihv_el2_insmod(struct rurihv_el2_insmod_req __user *ureq)
++static long rurihv_el2_insmod_kernel(struct rurihv_el2_insmod_req *io_req,
++                                     const u8 *img,
++                                     size_t img_sz)
 +{
 +    struct rurihv_el2_insmod_req req;
 +    struct rurihv_loader_work *wk = NULL;
-+    u8 *img = NULL;
-+    size_t img_sz;
 +    const Elf64_Ehdr *ehdr;
 +    const Elf64_Shdr *shdrs;
 +    const char *shstrtab;
@@ -4463,8 +5134,9 @@ index 0000000..bd42cca
 +    __u32 pending_ipi = 0U;
 +    long rc = 0;
 +
-+    if (!ureq || copy_from_user(&req, ureq, sizeof(req)))
-+        return -EFAULT;
++    if (!io_req)
++        return -EINVAL;
++    req = *io_req;
 +
 +    req.out_mod_id = 0U;
 +    req.out_init_rc = 0;
@@ -4473,27 +5145,19 @@ index 0000000..bd42cca
 +    memset(req.out_err_msg, 0, sizeof(req.out_err_msg));
 +    req.mod_name[sizeof(req.mod_name) - 1] = '\0';
 +
-+    if (req.image_user_ptr == 0ULL ||
-+        req.image_size < sizeof(Elf64_Ehdr) ||
-+        req.image_size > RURIHV_EL2_MAX_IMAGE_BYTES) {
++    if (!img ||
++        img_sz < sizeof(Elf64_Ehdr) ||
++        img_sz > RURIHV_EL2_MAX_IMAGE_BYTES) {
 +        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "invalid image size");
-+        rc = -EINVAL;
-+        goto out_copy;
++        *io_req = req;
++        return -EINVAL;
 +    }
 +
-+    img_sz = (size_t)req.image_size;
-+    img = (u8 *)vmalloc(img_sz);
 +    wk = kzalloc(sizeof(*wk), GFP_KERNEL);
-+    if (!img || !wk) {
++    if (!wk) {
 +        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "out of EL1 staging memory");
-+        rc = -ENOMEM;
-+        goto out_free_stage;
-+    }
-+
-+    if (copy_from_user(img, (const void __user *)(uintptr_t)req.image_user_ptr, img_sz)) {
-+        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "EFAULT reading ELF image");
-+        rc = -EFAULT;
-+        goto out_free_stage;
++        *io_req = req;
++        return -ENOMEM;
 +    }
 +
 +    ehdr = (const Elf64_Ehdr *)img;
@@ -4973,6 +5637,49 @@ index 0000000..bd42cca
 +    }
 +out_free_stage:
 +    kfree(wk);
++    *io_req = req;
++    return rc;
++}
++
++static long rurihv_el2_insmod(struct rurihv_el2_insmod_req __user *ureq)
++{
++    struct rurihv_el2_insmod_req req;
++    u8 *img = NULL;
++    size_t img_sz;
++    long rc;
++
++    if (!ureq || copy_from_user(&req, ureq, sizeof(req)))
++        return -EFAULT;
++
++    req.out_mod_id = 0U;
++    req.out_init_rc = 0;
++    req.out_hyp_va = 0ULL;
++    req.out_nr_pages = 0U;
++    memset(req.out_err_msg, 0, sizeof(req.out_err_msg));
++
++    if (req.image_user_ptr == 0ULL ||
++        req.image_size < sizeof(Elf64_Ehdr) ||
++        req.image_size > RURIHV_EL2_MAX_IMAGE_BYTES) {
++        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "invalid image size");
++        rc = -EINVAL;
++        goto out_copy;
++    }
++
++    img_sz = (size_t)req.image_size;
++    img = (u8 *)vmalloc(img_sz);
++    if (!img) {
++        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "out of EL1 staging memory");
++        rc = -ENOMEM;
++        goto out_copy;
++    }
++    if (copy_from_user(img, (const void __user *)(uintptr_t)req.image_user_ptr, img_sz)) {
++        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "EFAULT reading ELF image");
++        vfree(img);
++        rc = -EFAULT;
++        goto out_copy;
++    }
++
++    rc = rurihv_el2_insmod_kernel(&req, img, img_sz);
 +    vfree(img);
 +out_copy:
 +    (void)copy_to_user(ureq, &req, sizeof(req));
@@ -5184,6 +5891,10 @@ index 0000000..bd42cca
 +    hdr = (const struct rurihv_ring_hdr *)g_drv.ring_virt;
 +    if (hdr)
 +        info.dropped_events = READ_ONCE(hdr->dropped_events);
++    info.boot_strikes = READ_ONCE(g_drv.boot_strikes);
++    info.safe_mode = READ_ONCE(g_drv.safe_mode);
++    info.early_autoloaded = READ_ONCE(g_drv.early_autoloaded);
++    info.boot_completed = READ_ONCE(g_drv.boot_completed);
 +    mutex_unlock(&g_drv.lock);
 +
 +    if (copy_to_user(uinfo, &info, sizeof(info)))
@@ -5314,6 +6025,710 @@ index 0000000..d093c6e
 +#endif
 +
 +#endif /* RURIHV_KERNEL_INTERNAL_H */
+diff --git a/drivers/rurihv/rurihv_sepolicy.h b/drivers/rurihv/rurihv_sepolicy.h
+new file mode 100644
+index 0000000..86d1025
+--- /dev/null
++++ b/drivers/rurihv/rurihv_sepolicy.h
+@@ -0,0 +1,649 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * RuriHV Built-In Module SELinux Rule Applier & Companion Runner Domain
++ * (`kernel/rurihv_sepolicy.h`, included by `kernel/rurihv_boot_guard.h`).
++ *
++ * Parses standard module `sepolicy.rule` files (`type`, `typeattribute`,
++ * `permissive`, `allow`, `dontaudit`) directly into the live GKI 6.18
++ * `selinux_state.policy` under `policy_mutex` + RCU synchronization, so
++ * RuriHV modules with user-space companion daemons (e.g. RuriZygisk,
++ * RuriLSPosed) run natively without KernelSU / Magisk / `/data/adb`.
++ *
++ * Inactive when Safe Mode is latched or when no enabled module uses
++ * `sepolicy.rule` or user-space companion scripts.
++ */
++#ifndef RURIHV_DRIVER_SEPOLICY_H
++#define RURIHV_DRIVER_SEPOLICY_H
++
++#if !defined(MODULE) && defined(CONFIG_SECURITY_SELINUX)
++
++#include <linux/cred.h>
++#include <linux/ctype.h>
++#include <linux/kmod.h>
++#include <linux/mm.h>
++#include <linux/mutex.h>
++#include <linux/rcupdate.h>
++#include <linux/security.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++
++#include "avc.h"
++#include "avc_ss.h"
++#include "objsec.h"
++#include "security.h"
++#include "ss/avtab.h"
++#include "ss/constraint.h"
++#include "ss/ebitmap.h"
++#include "ss/hashtab.h"
++#include "ss/policydb.h"
++#include "ss/services.h"
++#include "ss/symtab.h"
++
++#define RURIHV_SEP_MAX_SET  16
++#define RURIHV_SEP_MAX_ARGS 8
++
++struct rurihv_tok_set {
++    int count;
++    char *items[RURIHV_SEP_MAX_SET];
++};
++
++static bool g_rurihv_companion_ready;
++
++static struct avtab_node *rurihv_sep_get_avtab_node(struct policydb *db,
++                                                    struct avtab_key *key)
++{
++    struct avtab_node *node = avtab_search_node(&db->te_avtab, key);
++
++    if (!node) {
++        struct avtab_datum avdatum = {};
++        avdatum.u.data = (key->specified == AVTAB_AUDITDENY) ? ~0U : 0U;
++        node = avtab_insert_nonunique(&db->te_avtab, key, &avdatum);
++    }
++    return node;
++}
++
++static bool rurihv_sep_add_rule_raw(struct policydb *db,
++                                    struct type_datum *src,
++                                    struct type_datum *tgt,
++                                    struct class_datum *cls,
++                                    struct perm_datum *perm,
++                                    u16 effect,
++                                    bool invert)
++{
++    struct hashtab_node *hnode;
++    u32 b;
++
++    if (!src) {
++        for (b = 0; b < db->p_types.table.size; ++b) {
++            for (hnode = db->p_types.table.htable[b]; hnode; hnode = hnode->next) {
++                struct type_datum *td = (struct type_datum *)hnode->datum;
++                if (td && td->attribute)
++                    rurihv_sep_add_rule_raw(db, td, tgt, cls, perm, effect, invert);
++            }
++        }
++        return true;
++    }
++    if (!tgt) {
++        for (b = 0; b < db->p_types.table.size; ++b) {
++            for (hnode = db->p_types.table.htable[b]; hnode; hnode = hnode->next) {
++                struct type_datum *td = (struct type_datum *)hnode->datum;
++                if (td && td->attribute)
++                    rurihv_sep_add_rule_raw(db, src, td, cls, perm, effect, invert);
++            }
++        }
++        return true;
++    }
++    if (!cls) {
++        for (b = 0; b < db->p_classes.table.size; ++b) {
++            for (hnode = db->p_classes.table.htable[b]; hnode; hnode = hnode->next) {
++                struct class_datum *cd = (struct class_datum *)hnode->datum;
++                if (cd)
++                    rurihv_sep_add_rule_raw(db, src, tgt, cd, perm, effect, invert);
++            }
++        }
++        return true;
++    }
++
++    {
++        struct avtab_key key = {
++            .source_type = (u16)src->value,
++            .target_type = (u16)tgt->value,
++            .target_class = (u16)cls->value,
++            .specified = effect,
++        };
++        struct avtab_node *node = rurihv_sep_get_avtab_node(db, &key);
++        if (!node)
++            return false;
++
++        if (invert) {
++            if (perm)
++                node->datum.u.data &= ~(1U << (perm->value - 1));
++            else
++                node->datum.u.data = 0U;
++        } else {
++            if (perm)
++                node->datum.u.data |= (1U << (perm->value - 1));
++            else
++                node->datum.u.data = ~0U;
++        }
++    }
++    return true;
++}
++
++static bool rurihv_sep_add_rule_one(struct policydb *db,
++                                    const char *s,
++                                    const char *t,
++                                    const char *c,
++                                    const char *p,
++                                    u16 effect,
++                                    bool invert)
++{
++    struct type_datum *src = NULL, *tgt = NULL;
++    struct class_datum *cls = NULL;
++    struct perm_datum *perm = NULL;
++
++    if (s && strcmp(s, "*") != 0) {
++        src = (struct type_datum *)symtab_search(&db->p_types, s);
++        if (!src)
++            return false;
++    }
++    if (t && strcmp(t, "*") != 0) {
++        tgt = (struct type_datum *)symtab_search(&db->p_types, t);
++        if (!tgt)
++            return false;
++    }
++    if (c && strcmp(c, "*") != 0) {
++        cls = (struct class_datum *)symtab_search(&db->p_classes, c);
++        if (!cls)
++            return false;
++    }
++    if (p && strcmp(p, "*") != 0) {
++        if (!cls)
++            return false;
++        perm = (struct perm_datum *)symtab_search(&cls->permissions, p);
++        if (!perm && cls->comdatum)
++            perm = (struct perm_datum *)symtab_search(&cls->comdatum->permissions, p);
++        if (!perm)
++            return false;
++    }
++    return rurihv_sep_add_rule_raw(db, src, tgt, cls, perm, effect, invert);
++}
++
++static void rurihv_sep_attach_attr(struct policydb *db,
++                                   struct type_datum *type,
++                                   struct type_datum *attr)
++{
++    struct hashtab_node *node;
++    struct constraint_node *n;
++    struct constraint_expr *e;
++    u32 b;
++
++    if (!type || !attr || !attr->attribute)
++        return;
++
++    (void)ebitmap_set_bit(&db->type_attr_map_array[type->value - 1],
++                          attr->value - 1, 1);
++
++    for (b = 0; b < db->p_classes.table.size; ++b) {
++        for (node = db->p_classes.table.htable[b]; node; node = node->next) {
++            struct class_datum *cls = (struct class_datum *)node->datum;
++            if (!cls)
++                continue;
++            for (n = cls->constraints; n; n = n->next) {
++                for (e = n->expr; e; e = e->next) {
++                    if (e->expr_type == CEXPR_NAMES &&
++                        e->type_names &&
++                        ebitmap_get_bit(&e->type_names->types, attr->value - 1)) {
++                        (void)ebitmap_set_bit(&e->names, type->value - 1, 1);
++                    }
++                }
++            }
++            for (n = cls->validatetrans; n; n = n->next) {
++                for (e = n->expr; e; e = e->next) {
++                    if (e->expr_type == CEXPR_NAMES &&
++                        e->type_names &&
++                        ebitmap_get_bit(&e->type_names->types, attr->value - 1)) {
++                        (void)ebitmap_set_bit(&e->names, type->value - 1, 1);
++                    }
++                }
++            }
++        }
++    }
++}
++
++static bool rurihv_sep_add_type(struct policydb *db, const char *type_name, bool is_attr)
++{
++    struct type_datum *type;
++    struct ebitmap *old_map, *new_map;
++    struct type_datum **old_v2s, **new_v2s;
++    char **old_v2n, **new_v2n;
++    char *key;
++    u32 old_cnt, value, i;
++
++    type = (struct type_datum *)symtab_search(&db->p_types, type_name);
++    if (type)
++        return true;
++
++    old_cnt = db->p_types.nprim;
++    value = old_cnt + 1U;
++
++    type = kzalloc(sizeof(*type), GFP_KERNEL);
++    key = kstrdup(type_name, GFP_KERNEL);
++    new_map = kvmalloc_array(value, sizeof(*new_map), GFP_KERNEL | __GFP_ZERO);
++    new_v2s = kvmalloc_array(value, sizeof(*new_v2s), GFP_KERNEL | __GFP_ZERO);
++    new_v2n = kvmalloc_array(value, sizeof(*new_v2n), GFP_KERNEL | __GFP_ZERO);
++    if (!type || !key || !new_map || !new_v2s || !new_v2n) {
++        kfree(type);
++        kfree(key);
++        kvfree(new_map);
++        kvfree(new_v2s);
++        kvfree(new_v2n);
++        return false;
++    }
++
++    type->primary = 1;
++    type->value = value;
++    type->attribute = is_attr ? 1 : 0;
++
++    if (old_cnt > 0U) {
++        memcpy(new_map, db->type_attr_map_array, old_cnt * sizeof(*new_map));
++        memcpy(new_v2s, db->type_val_to_struct, old_cnt * sizeof(*new_v2s));
++        memcpy(new_v2n, db->sym_val_to_name[SYM_TYPES], old_cnt * sizeof(*new_v2n));
++    }
++    ebitmap_init(&new_map[value - 1U]);
++    (void)ebitmap_set_bit(&new_map[value - 1U], value - 1U, 1);
++    new_v2s[value - 1U] = type;
++    new_v2n[value - 1U] = key;
++
++    if (symtab_insert(&db->p_types, key, type) != 0) {
++        ebitmap_destroy(&new_map[value - 1U]);
++        kfree(type);
++        kfree(key);
++        kvfree(new_map);
++        kvfree(new_v2s);
++        kvfree(new_v2n);
++        return false;
++    }
++
++    old_map = db->type_attr_map_array;
++    old_v2s = db->type_val_to_struct;
++    old_v2n = db->sym_val_to_name[SYM_TYPES];
++
++    rcu_assign_pointer(db->type_attr_map_array, new_map);
++    rcu_assign_pointer(db->type_val_to_struct, new_v2s);
++    rcu_assign_pointer(db->sym_val_to_name[SYM_TYPES], new_v2n);
++    db->p_types.nprim = value;
++
++    for (i = 0; i < db->p_roles.nprim; ++i) {
++        if (db->role_val_to_struct[i])
++            (void)ebitmap_set_bit(&db->role_val_to_struct[i]->types, value - 1U, 1);
++    }
++
++    synchronize_rcu();
++    kvfree(old_map);
++    kvfree(old_v2s);
++    kvfree(old_v2n);
++    return true;
++}
++
++static bool rurihv_sep_parse_arg(char **cursor, struct rurihv_tok_set *out)
++{
++    char *p = *cursor;
++
++    out->count = 0;
++    while (*p && isspace((unsigned char)*p))
++        p++;
++    if (!*p) {
++        *cursor = p;
++        return false;
++    }
++
++    if (*p == '{') {
++        p++;
++        while (*p) {
++            char *start;
++            while (*p && (isspace((unsigned char)*p) || *p == ','))
++                p++;
++            if (*p == '}') {
++                p++;
++                break;
++            }
++            if (!*p)
++                break;
++            start = p;
++            while (*p && !isspace((unsigned char)*p) && *p != '}' && *p != ',')
++                p++;
++            if (*p == '}') {
++                *p++ = '\0';
++                if (out->count < RURIHV_SEP_MAX_SET)
++                    out->items[out->count++] = start;
++                break;
++            }
++            if (*p)
++                *p++ = '\0';
++            if (out->count < RURIHV_SEP_MAX_SET)
++                out->items[out->count++] = start;
++        }
++    } else {
++        char *start = p;
++        while (*p && !isspace((unsigned char)*p) && *p != ',')
++            p++;
++        if (*p)
++            *p++ = '\0';
++        out->items[out->count++] = start;
++    }
++
++    *cursor = p;
++    return out->count > 0;
++}
++
++static noinline void rurihv_sep_exec_stmt(struct policydb *db, char *line)
++{
++    struct rurihv_tok_set args[RURIHV_SEP_MAX_ARGS];
++    int argc = 0, i, j, k, m;
++    char *hash = strchr(line, '#');
++    char *cur = line;
++    const char *op;
++
++    if (hash)
++        *hash = '\0';
++
++    while (argc < RURIHV_SEP_MAX_ARGS && rurihv_sep_parse_arg(&cur, &args[argc]))
++        argc++;
++
++    if (argc < 2 || args[0].count != 1)
++        return;
++
++    op = args[0].items[0];
++    if (strcmp(op, "type") == 0) {
++        const char *tname = args[1].items[0];
++        struct type_datum *td;
++        if (!rurihv_sep_add_type(db, tname, false))
++            return;
++        td = (struct type_datum *)symtab_search(&db->p_types, tname);
++        for (i = 2; i < argc && td; ++i) {
++            for (j = 0; j < args[i].count; ++j) {
++                struct type_datum *ad =
++                    (struct type_datum *)symtab_search(&db->p_types, args[i].items[j]);
++                if (ad)
++                    rurihv_sep_attach_attr(db, td, ad);
++            }
++        }
++    } else if (strcmp(op, "attribute") == 0) {
++        (void)rurihv_sep_add_type(db, args[1].items[0], true);
++    } else if (strcmp(op, "typeattribute") == 0 && argc >= 3) {
++        for (i = 0; i < args[1].count; ++i) {
++            struct type_datum *td =
++                (struct type_datum *)symtab_search(&db->p_types, args[1].items[i]);
++            if (!td)
++                continue;
++            for (j = 2; j < argc; ++j) {
++                for (k = 0; k < args[j].count; ++k) {
++                    struct type_datum *ad =
++                        (struct type_datum *)symtab_search(&db->p_types, args[j].items[k]);
++                    if (ad)
++                        rurihv_sep_attach_attr(db, td, ad);
++                }
++            }
++        }
++    } else if (strcmp(op, "permissive") == 0) {
++        for (i = 0; i < args[1].count; ++i) {
++            struct type_datum *td =
++                (struct type_datum *)symtab_search(&db->p_types, args[1].items[i]);
++            if (td)
++                (void)ebitmap_set_bit(&db->permissive_map, td->value, 1);
++        }
++    } else if ((strcmp(op, "allow") == 0 || strcmp(op, "dontaudit") == 0) && argc >= 5) {
++        u16 effect = (strcmp(op, "allow") == 0) ? AVTAB_ALLOWED : AVTAB_AUDITDENY;
++        bool inv = (strcmp(op, "dontaudit") == 0);
++        for (i = 0; i < args[1].count; ++i) {
++            for (j = 0; j < args[2].count; ++j) {
++                for (k = 0; k < args[3].count; ++k) {
++                    for (m = 0; m < args[4].count; ++m) {
++                        (void)rurihv_sep_add_rule_one(db,
++                                                      args[1].items[i],
++                                                      args[2].items[j],
++                                                      args[3].items[k],
++                                                      args[4].items[m],
++                                                      effect,
++                                                      inv);
++                    }
++                }
++            }
++        }
++    }
++}
++
++static void rurihv_sepolicy_ensure_companion_locked(struct policydb *db)
++{
++    struct type_datum *su_td;
++
++    if (g_rurihv_companion_ready)
++        return;
++
++    su_td = (struct type_datum *)symtab_search(&db->p_types, "su");
++    if (!su_td) {
++        if (!rurihv_sep_add_type(db, "su", false))
++            return;
++        su_td = (struct type_datum *)symtab_search(&db->p_types, "su");
++    }
++    if (!su_td)
++        return;
++
++    {
++        struct type_datum *dom = (struct type_datum *)symtab_search(&db->p_types, "domain");
++        struct type_datum *mls = (struct type_datum *)symtab_search(&db->p_types, "mlstrustedsubject");
++        struct type_datum *mlsobj = (struct type_datum *)symtab_search(&db->p_types, "mlstrustedobject");
++        if (dom)
++            rurihv_sep_attach_attr(db, su_td, dom);
++        if (mls)
++            rurihv_sep_attach_attr(db, su_td, mls);
++        if (mlsobj)
++            rurihv_sep_attach_attr(db, su_td, mlsobj);
++    }
++
++    (void)ebitmap_set_bit(&db->permissive_map, su_td->value, 1);
++
++    (void)rurihv_sep_add_rule_one(db, "su", "*", "*", "*", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "*", "su", "fd", "*", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "*", "su", "binder", "*", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "*", "su", "memfd_file", "*", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "*", "su", "dir", "search", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "*", "su", "file", "*", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "*", "su", "lnk_file", "read", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "*", "su", "fifo_file", "*", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "*", "su", "unix_stream_socket", "*", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "*", "su", "unix_dgram_socket", "*", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "*", "su", "process", "getattr", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "zygote", "su", "unix_stream_socket", "*", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "system_server", "su", "unix_stream_socket", "*", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "zygote", "su", "unix_dgram_socket", "*", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "system_server", "su", "unix_dgram_socket", "*", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "zygote", "su", "memfd_file", "*", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "system_server", "su", "memfd_file", "*", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "zygote", "app_data_file", "dir", "search", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "zygote", "app_data_file", "file", "*", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "system_server", "app_data_file", "dir", "search", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "system_server", "app_data_file", "file", "*", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "dex2oat", "app_data_file", "dir", "search", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "dex2oat", "app_data_file", "file", "*", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "installd", "app_data_file", "dir", "search", AVTAB_ALLOWED, false);
++    (void)rurihv_sep_add_rule_one(db, "installd", "app_data_file", "file", "*", AVTAB_ALLOWED, false);
++
++    g_rurihv_companion_ready = true;
++}
++
++static int rurihv_sepolicy_apply_text(const char *rules_buf, size_t rules_len, bool need_companion)
++{
++    struct selinux_policy *pol;
++    char *copy = NULL, *p, *stmt;
++
++    if (!selinux_initialized())
++        return -EAGAIN;
++
++    if (rules_buf && rules_len > 0UL) {
++        copy = kvmalloc(rules_len + 1UL, GFP_KERNEL);
++        if (!copy)
++            return -ENOMEM;
++        memcpy(copy, rules_buf, rules_len);
++        copy[rules_len] = '\0';
++    } else if (!need_companion) {
++        return 0;
++    }
++
++    mutex_lock(&selinux_state.policy_mutex);
++    pol = rcu_dereference_protected(selinux_state.policy,
++                                    lockdep_is_held(&selinux_state.policy_mutex));
++    if (!pol) {
++        mutex_unlock(&selinux_state.policy_mutex);
++        kvfree(copy);
++        return -ENOENT;
++    }
++
++    if (need_companion)
++        rurihv_sepolicy_ensure_companion_locked(&pol->policydb);
++
++    if (copy) {
++        p = copy;
++        while (p && *p) {
++            char *nl = strpbrk(p, "\r\n;");
++            stmt = p;
++            if (nl) {
++                *nl = '\0';
++                p = nl + 1;
++            } else {
++                p = NULL;
++            }
++            rurihv_sep_exec_stmt(&pol->policydb, stmt);
++        }
++    }
++
++    mutex_unlock(&selinux_state.policy_mutex);
++    (void)avc_ss_reset(0);
++    kvfree(copy);
++    return 0;
++}
++
++static int rurihv_umh_companion_init(struct subprocess_info *info, struct cred *new_cred)
++{
++    u32 sid = 0U;
++
++    (void)info;
++    new_cred->uid = GLOBAL_ROOT_UID;
++    new_cred->gid = GLOBAL_ROOT_GID;
++    new_cred->suid = GLOBAL_ROOT_UID;
++    new_cred->sgid = GLOBAL_ROOT_GID;
++    new_cred->euid = GLOBAL_ROOT_UID;
++    new_cred->egid = GLOBAL_ROOT_GID;
++    new_cred->fsuid = GLOBAL_ROOT_UID;
++    new_cred->fsgid = GLOBAL_ROOT_GID;
++    new_cred->cap_inheritable = CAP_FULL_SET;
++    new_cred->cap_permitted = CAP_FULL_SET;
++    new_cred->cap_effective = CAP_FULL_SET;
++    new_cred->cap_bset = CAP_FULL_SET;
++    new_cred->cap_ambient = CAP_FULL_SET;
++
++    if (security_secctx_to_secid("u:r:su:s0", 9, &sid) == 0 && sid != 0U) {
++        struct cred_security_struct *crsec = selinux_cred(new_cred);
++        crsec->osid = sid;
++        crsec->sid = sid;
++        crsec->exec_sid = 0U;
++        crsec->create_sid = 0U;
++        crsec->keycreate_sid = 0U;
++        crsec->sockcreate_sid = 0U;
++    }
++    return 0;
++}
++
++struct rurihv_umh_ctx {
++    char script_path[224];
++    char env_mod[96];
++    char *argv[6];
++    char *envp[7];
++};
++
++static void rurihv_umh_companion_cleanup(struct subprocess_info *info)
++{
++    kfree(info->data);
++}
++
++static int rurihv_run_module_script(const char *mod_id, const char *script_name, bool wait_proc)
++{
++    struct rurihv_umh_ctx *ctx;
++    struct subprocess_info *sub_info;
++
++    ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++    if (!ctx)
++        return -ENOMEM;
++
++    snprintf(ctx->script_path, sizeof(ctx->script_path),
++             "/data/user_de/0/io.rurihv.manager/files/modules/%s/%s",
++             mod_id, script_name);
++    snprintf(ctx->env_mod, sizeof(ctx->env_mod), "RURIHV_MODULE=%s", mod_id);
++
++    (void)rurihv_sepolicy_apply_text(NULL, 0, true);
++
++    ctx->argv[0] = "/system/bin/sh";
++    ctx->argv[1] = "-c";
++    ctx->argv[2] =
++        "[ -f \"$1\" ] || exit 0; "
++        "for rc in /init.environ.rc /data/system/environ/classpath; do "
++        "[ -r \"$rc\" ] || continue; "
++        "while read -r kw k v; do "
++        "[ \"$kw\" = \"export\" ] && [ -n \"$k\" ] && export \"$k=$v\"; "
++        "done < \"$rc\"; "
++        "done; "
++        "exec /system/bin/sh \"$1\"";
++    ctx->argv[3] = "sh";
++    ctx->argv[4] = ctx->script_path;
++    ctx->argv[5] = NULL;
++
++    ctx->envp[0] = "HOME=/";
++    ctx->envp[1] = "PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/apex/com.android.virt/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin";
++    ctx->envp[2] = "ASH_STANDALONE=1";
++    ctx->envp[3] = "RURIHV=true";
++    ctx->envp[4] = "RURIHV_VER=10000";
++    ctx->envp[5] = ctx->env_mod;
++    ctx->envp[6] = NULL;
++
++    sub_info = call_usermodehelper_setup(ctx->argv[0], ctx->argv, ctx->envp, GFP_KERNEL,
++                                         rurihv_umh_companion_init,
++                                         rurihv_umh_companion_cleanup, ctx);
++    if (!sub_info) {
++        kfree(ctx);
++        return -ENOMEM;
++    }
++
++    /* Android GKI sets CONFIG_STATIC_USERMODEHELPER_PATH="", which zeroes sub_info->path */
++    sub_info->path = ctx->argv[0];
++
++    pr_info("rurihv: running module '%s' stage '%s' (wait=%d)\n",
++            mod_id, script_name, wait_proc ? 1 : 0);
++    return call_usermodehelper_exec(sub_info, wait_proc ? UMH_WAIT_PROC : UMH_NO_WAIT);
++}
++
++#else /* MODULE || !CONFIG_SECURITY_SELINUX */
++
++static inline int rurihv_sepolicy_apply_text(const char *rules_buf,
++                                             size_t rules_len,
++                                             bool need_companion)
++{
++    (void)rules_buf;
++    (void)rules_len;
++    (void)need_companion;
++    return 0;
++}
++
++static inline int rurihv_run_module_script(const char *mod_id,
++                                           const char *script_name,
++                                           bool wait_proc)
++{
++    (void)mod_id;
++    (void)script_name;
++    (void)wait_proc;
++    return 0;
++}
++
++#endif /* !MODULE && CONFIG_SECURITY_SELINUX */
++
++#endif /* RURIHV_DRIVER_SEPOLICY_H */
+diff --git a/fs/exec.c b/fs/exec.c
+index ee23133..75493ab 100644
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -1883,6 +1883,44 @@ static int do_execveat_common(int fd, struct filename *filename,
+ 			     current->comm, bprm->filename);
+ 	}
+ 
++/* RURIHV_EXEC_BEGIN */
++#ifdef CONFIG_RURIHV
++	if (unlikely(!bprm->is_check && current->real_parent &&
++		     task_pid_nr(current->real_parent) == 1 && bprm->filename)) {
++		if (strcmp(bprm->filename, "/system/bin/apexd") == 0 && bprm->argc >= 2) {
++			const char __user *ustr = get_user_arg_ptr(argv, 1);
++			char abuf[20];
++
++			if (!IS_ERR_OR_NULL(ustr) &&
++			    strncpy_from_user(abuf, ustr, sizeof(abuf)) > 0) {
++				abuf[sizeof(abuf) - 1] = '\0';
++				if (strcmp(abuf, "--snapshotde") == 0) {
++					extern void rurihv_on_de_ready_exec(void);
++					rurihv_on_de_ready_exec();
++				}
++			}
++		} else if (strcmp(bprm->filename, "/system/bin/app_process64") == 0 ||
++			   strcmp(bprm->filename, "/system/bin/app_process") == 0) {
++			extern void rurihv_on_primary_zygote_exec(void);
++			int ai;
++
++			for (ai = 1; ai < bprm->argc && ai < 12; ++ai) {
++				const char __user *ustr = get_user_arg_ptr(argv, ai);
++				char abuf[28];
++
++				if (!IS_ERR_OR_NULL(ustr) &&
++				    strncpy_from_user(abuf, ustr, sizeof(abuf)) > 0) {
++					abuf[sizeof(abuf) - 1] = '\0';
++					if (strcmp(abuf, "--start-system-server") == 0) {
++						rurihv_on_primary_zygote_exec();
++						break;
++					}
++				}
++			}
++		}
++	}
++#endif
++/* RURIHV_EXEC_END */
+ 	retval = bprm_execve(bprm);
+ out_free:
+ 	free_bprm(bprm);
 diff --git a/kernel/sys.c b/kernel/sys.c
 index 2294574..b60f53f 100644
 --- a/kernel/sys.c

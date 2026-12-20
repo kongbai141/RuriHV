@@ -31,6 +31,11 @@
     <string name="home_watch_status">Context Watch</string>
     <string name="home_watch_active">Active (%1$s)</string>
     <string name="home_watch_idle">Idle</string>
+    <string name="home_boot_guard_title">Early-Boot Guard</string>
+    <string name="home_boot_guard_ok">Early loaded: %1$d · Strikes: %2$d/3</string>
+    <string name="home_boot_guard_safe">Safe Mode active (%1$d/3) · Tap to clear</string>
+    <string name="home_safemode_title">Anti-Brick Safe Mode Active</string>
+    <string name="home_safemode_desc">%1$d consecutive boot failures detected — all modules disabled (tap to clear)</string>
 
     <!-- Scope -->
     <string name="scope_search_placeholder">Search apps</string>

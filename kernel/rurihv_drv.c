@@ -67,6 +67,7 @@ extern void kvm_nvhe_sym(rurihv_el2_hvc_handler)(struct user_pt_regs *regs);
 extern const struct pkvm_module_ops kvm_nvhe_sym(module_ops);
 bool rurihv_watch_active;
 void rurihv_on_task_switch(struct task_struct *prev, struct task_struct *next);
+void rurihv_on_primary_zygote_exec(void);
 #endif
 int rurihv_handle_prctl(int option,
                          unsigned long arg2,
@@ -95,6 +96,10 @@ struct rurihv_drv_state {
     unsigned long target_pgd_pa;
     uid_t cold_watch_uid;
     __u32 last_watch_sync_seq;
+    __u32 boot_strikes;
+    __u32 safe_mode;
+    __u32 early_autoloaded;
+    __u32 boot_completed;
 };
 
 static struct rurihv_drv_state g_drv = {
@@ -376,6 +381,7 @@ static long rurihv_wait_events(unsigned long timeout_ms)
 }
 
 #include "rurihv_el2_loader.h"
+#include "rurihv_boot_guard.h"
 
 int rurihv_handle_prctl(int option,
                          unsigned long arg2,
@@ -479,6 +485,12 @@ int rurihv_handle_prctl(int option,
         return 1;
     case RURIHV_PR_SET_SCOPE:
         *out_ret = rurihv_set_scope_uids((const __u32 __user *)arg3, (size_t)arg4);
+        return 1;
+    case RURIHV_PR_SYNC_BOOT_BUNDLE:
+        *out_ret = rurihv_sync_boot_bundle((const void __user *)arg3, (size_t)arg4);
+        return 1;
+    case RURIHV_PR_BOOT_GUARD:
+        *out_ret = rurihv_boot_guard_ctl(arg3);
         return 1;
     default:
         *out_ret = -EINVAL;

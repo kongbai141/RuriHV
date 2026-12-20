@@ -30,6 +30,7 @@ HOOK_FILES=(
     "drivers/Makefile"
     "drivers/Kconfig"
     "kernel/sys.c"
+    "fs/exec.c"
     "arch/arm64/kernel/process.c"
     "arch/arm64/kvm/hyp/nvhe/Makefile"
     "arch/arm64/kvm/hyp/nvhe/mem_protect.c"

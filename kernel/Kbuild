@@ -20,6 +20,7 @@ RURIHV_BUILD_MODE := $(CONFIG_RURIHV)
 endif
 
 ifeq ($(RURIHV_BUILD_MODE),y)
+ccflags-y += -I$(srctree)/security/selinux -I$(srctree)/security/selinux/include
 # Built-in GKI 2.0 mode: verify setup.sh / standalone patch hooks at compile time.
 ifneq ($(shell grep -q -F "rurihv_handle_prctl" $(srctree)/kernel/sys.c 2>/dev/null; echo $$?),0)
 $(error RuriHV prctl hook missing in kernel/sys.c! Apply patches/android17-6.18-gki-hooks.patch or run kernel/setup.sh)

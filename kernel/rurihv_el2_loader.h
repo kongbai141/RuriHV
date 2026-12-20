@@ -557,12 +557,12 @@ struct rurihv_loader_work {
     struct rurihv_plt_entry plts[RURIHV_EL2_MAX_EXT_PLT];
 };
 
-static long rurihv_el2_insmod(struct rurihv_el2_insmod_req __user *ureq)
+static long rurihv_el2_insmod_kernel(struct rurihv_el2_insmod_req *io_req,
+                                     const u8 *img,
+                                     size_t img_sz)
 {
     struct rurihv_el2_insmod_req req;
     struct rurihv_loader_work *wk = NULL;
-    u8 *img = NULL;
-    size_t img_sz;
     const Elf64_Ehdr *ehdr;
     const Elf64_Shdr *shdrs;
     const char *shstrtab;
@@ -590,8 +590,9 @@ static long rurihv_el2_insmod(struct rurihv_el2_insmod_req __user *ureq)
     __u32 pending_ipi = 0U;
     long rc = 0;
 
-    if (!ureq || copy_from_user(&req, ureq, sizeof(req)))
-        return -EFAULT;
+    if (!io_req)
+        return -EINVAL;
+    req = *io_req;
 
     req.out_mod_id = 0U;
     req.out_init_rc = 0;
@@ -600,27 +601,19 @@ static long rurihv_el2_insmod(struct rurihv_el2_insmod_req __user *ureq)
     memset(req.out_err_msg, 0, sizeof(req.out_err_msg));
     req.mod_name[sizeof(req.mod_name) - 1] = '\0';
 
-    if (req.image_user_ptr == 0ULL ||
-        req.image_size < sizeof(Elf64_Ehdr) ||
-        req.image_size > RURIHV_EL2_MAX_IMAGE_BYTES) {
+    if (!img ||
+        img_sz < sizeof(Elf64_Ehdr) ||
+        img_sz > RURIHV_EL2_MAX_IMAGE_BYTES) {
         scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "invalid image size");
-        rc = -EINVAL;
-        goto out_copy;
+        *io_req = req;
+        return -EINVAL;
     }
 
-    img_sz = (size_t)req.image_size;
-    img = (u8 *)vmalloc(img_sz);
     wk = kzalloc(sizeof(*wk), GFP_KERNEL);
-    if (!img || !wk) {
+    if (!wk) {
         scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "out of EL1 staging memory");
-        rc = -ENOMEM;
-        goto out_free_stage;
-    }
-
-    if (copy_from_user(img, (const void __user *)(uintptr_t)req.image_user_ptr, img_sz)) {
-        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "EFAULT reading ELF image");
-        rc = -EFAULT;
-        goto out_free_stage;
+        *io_req = req;
+        return -ENOMEM;
     }
 
     ehdr = (const Elf64_Ehdr *)img;
@@ -1100,6 +1093,49 @@ out_free_pages:
     }
 out_free_stage:
     kfree(wk);
+    *io_req = req;
+    return rc;
+}
+
+static long rurihv_el2_insmod(struct rurihv_el2_insmod_req __user *ureq)
+{
+    struct rurihv_el2_insmod_req req;
+    u8 *img = NULL;
+    size_t img_sz;
+    long rc;
+
+    if (!ureq || copy_from_user(&req, ureq, sizeof(req)))
+        return -EFAULT;
+
+    req.out_mod_id = 0U;
+    req.out_init_rc = 0;
+    req.out_hyp_va = 0ULL;
+    req.out_nr_pages = 0U;
+    memset(req.out_err_msg, 0, sizeof(req.out_err_msg));
+
+    if (req.image_user_ptr == 0ULL ||
+        req.image_size < sizeof(Elf64_Ehdr) ||
+        req.image_size > RURIHV_EL2_MAX_IMAGE_BYTES) {
+        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "invalid image size");
+        rc = -EINVAL;
+        goto out_copy;
+    }
+
+    img_sz = (size_t)req.image_size;
+    img = (u8 *)vmalloc(img_sz);
+    if (!img) {
+        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "out of EL1 staging memory");
+        rc = -ENOMEM;
+        goto out_copy;
+    }
+    if (copy_from_user(img, (const void __user *)(uintptr_t)req.image_user_ptr, img_sz)) {
+        scnprintf(req.out_err_msg, sizeof(req.out_err_msg), "EFAULT reading ELF image");
+        vfree(img);
+        rc = -EFAULT;
+        goto out_copy;
+    }
+
+    rc = rurihv_el2_insmod_kernel(&req, img, img_sz);
     vfree(img);
 out_copy:
     (void)copy_to_user(ureq, &req, sizeof(req));
@@ -1311,6 +1347,10 @@ static long rurihv_query_core_info(struct rurihv_core_info __user *uinfo)
     hdr = (const struct rurihv_ring_hdr *)g_drv.ring_virt;
     if (hdr)
         info.dropped_events = READ_ONCE(hdr->dropped_events);
+    info.boot_strikes = READ_ONCE(g_drv.boot_strikes);
+    info.safe_mode = READ_ONCE(g_drv.safe_mode);
+    info.early_autoloaded = READ_ONCE(g_drv.early_autoloaded);
+    info.boot_completed = READ_ONCE(g_drv.boot_completed);
     mutex_unlock(&g_drv.lock);
 
     if (copy_to_user(uinfo, &info, sizeof(info)))

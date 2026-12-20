@@ -31,6 +31,11 @@
     <string name="home_watch_status">上下文监听</string>
     <string name="home_watch_active">已激活 (%1$s)</string>
     <string name="home_watch_idle">空闲</string>
+    <string name="home_boot_guard_title">早期加载与防砖守护</string>
+    <string name="home_boot_guard_ok">早期已加载 %1$d 个模块 · 失败计数 %2$d/3</string>
+    <string name="home_boot_guard_safe">安全模式已启用 (%1$d/3)，点击解除</string>
+    <string name="home_safemode_title">防砖安全模式已触发</string>
+    <string name="home_safemode_desc">检测到连续 %1$d 次启动失败，已自动禁用全部模块（点击解除）</string>
 
     <!-- Scope -->
     <string name="scope_search_placeholder">搜索应用</string>

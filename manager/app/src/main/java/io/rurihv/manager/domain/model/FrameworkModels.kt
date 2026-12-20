@@ -16,6 +16,10 @@ data class CoreFrameworkInfo(
     val scopeUidCount: Int = 0,
     val watchPgdPa: String = "0x0",
     val droppedEvents: Long = 0L,
+    val bootStrikes: Int = 0,
+    val safeMode: Boolean = false,
+    val earlyAutoloaded: Int = 0,
+    val bootCompleted: Boolean = false,
 )
 
 @Serializable

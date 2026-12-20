@@ -22,6 +22,8 @@ pub const RURIHV_PR_EL2_RMMOD: usize = 7;
 pub const RURIHV_PR_EL2_LSMOD: usize = 8;
 pub const RURIHV_PR_EL2_MOD_CALL: usize = 9;
 pub const RURIHV_PR_SET_SCOPE: usize = 10;
+pub const RURIHV_PR_SYNC_BOOT_BUNDLE: usize = 11;
+pub const RURIHV_PR_BOOT_GUARD: usize = 12;
 
 pub const RURIHV_MAX_EL2_MODS: usize = 16;
 pub const RURIHV_MAX_SCOPE_UIDS: usize = 64;
@@ -44,7 +46,10 @@ pub struct RuriHvCoreInfo {
     pub scope_uid_count: u32,
     pub watch_pgd_pa: u64,
     pub dropped_events: u64,
-    pub reserved: [u64; 2],
+    pub boot_strikes: u32,
+    pub safe_mode: u32,
+    pub early_autoloaded: u32,
+    pub boot_completed: u32,
 }
 
 #[repr(C)]
@@ -428,6 +433,26 @@ mod os_dev {
                 result: call.result,
             }
         }
+
+        pub fn sync_boot_bundle(&self, bundle: &[u8]) -> Result<(), i32> {
+            if bundle.is_empty() {
+                return Err(-22);
+            }
+            unsafe {
+                rurihv_prctl(
+                    RURIHV_PR_SYNC_BOOT_BUNDLE,
+                    bundle.as_ptr() as usize,
+                    bundle.len(),
+                    0,
+                )?;
+            }
+            Ok(())
+        }
+
+        pub fn boot_guard_ctl(&self, cmd: u32) -> Result<i32, i32> {
+            let ret = unsafe { rurihv_prctl(RURIHV_PR_BOOT_GUARD, cmd as usize, 0, 0)? };
+            Ok(ret as i32)
+        }
     }
 }
 
@@ -495,6 +520,14 @@ mod os_dev {
                 status: -38,
                 result: [0; 2],
             }
+        }
+
+        pub fn sync_boot_bundle(&self, _bundle: &[u8]) -> Result<(), i32> {
+            Err(-38)
+        }
+
+        pub fn boot_guard_ctl(&self, _cmd: u32) -> Result<i32, i32> {
+            Err(-38)
         }
     }
 }

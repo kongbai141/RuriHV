@@ -10,6 +10,7 @@ import io.rurihv.manager.domain.model.ManagedModuleConfig
 import io.rurihv.manager.domain.model.TargetAppInfo
 import io.rurihv.manager.domain.model.TraceEventItem
 import io.rurihv.manager.domain.usecase.ClearRingEventsUseCase
+import io.rurihv.manager.domain.usecase.ClearSafeModeUseCase
 import io.rurihv.manager.domain.usecase.ExportBtfBundleUseCase
 import io.rurihv.manager.domain.usecase.GetVerifiedBtfSummaryUseCase
 import io.rurihv.manager.domain.usecase.InstallModuleBytesUseCase
@@ -38,6 +39,7 @@ class OverviewViewModel(
     observeInstalledModules: ObserveInstalledModulesUseCase,
     observeEl2Modules: ObserveEl2ModulesUseCase,
     private val refreshFramework: RefreshFrameworkUseCase,
+    private val clearSafeModeUseCase: ClearSafeModeUseCase,
 ) : ViewModel() {
     val coreInfo: StateFlow<CoreFrameworkInfo> = observeCoreInfo()
     val installedModules: StateFlow<List<InstalledRuriModule>> = observeInstalledModules()
@@ -46,6 +48,12 @@ class OverviewViewModel(
     fun refresh() {
         viewModelScope.launch {
             refreshFramework()
+        }
+    }
+
+    fun clearSafeMode() {
+        viewModelScope.launch {
+            clearSafeModeUseCase()
         }
     }
 }

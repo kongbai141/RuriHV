@@ -53,6 +53,7 @@ initialize_variables() {
 	DRIVER_MAKEFILE="$DRIVER_DIR/Makefile"
 	DRIVER_KCONFIG="$DRIVER_DIR/Kconfig"
 	KERNEL_SYS_C="$KERNEL_DIR/kernel/sys.c"
+	FS_EXEC_C="$KERNEL_DIR/fs/exec.c"
 	ARM64_PROCESS_C="$KERNEL_DIR/arch/arm64/kernel/process.c"
 	NVHE_MEM_PROTECT_C="$KERNEL_DIR/arch/arm64/kvm/hyp/nvhe/mem_protect.c"
 	NVHE_SWITCH_C="$KERNEL_DIR/arch/arm64/kvm/hyp/nvhe/switch.c"
@@ -93,6 +94,11 @@ perform_cleanup() {
 	if [ -f "$KERNEL_SYS_C" ] && grep -q "RURIHV_PRCTL_BEGIN" "$KERNEL_SYS_C"; then
 		sed -i '/\/\* RURIHV_PRCTL_BEGIN \*\//,/\/\* RURIHV_PRCTL_END \*\//d' "$KERNEL_SYS_C"
 		echo "[-] Reverted kernel/sys.c."
+	fi
+
+	if [ -f "$FS_EXEC_C" ] && grep -q "RURIHV_EXEC_BEGIN" "$FS_EXEC_C"; then
+		sed -i '/\/\* RURIHV_EXEC_BEGIN \*\//,/\/\* RURIHV_EXEC_END \*\//d' "$FS_EXEC_C"
+		echo "[-] Reverted fs/exec.c."
 	fi
 
 	if [ -f "$ARM64_PROCESS_C" ] && grep -q "RURIHV_SWITCH_BEGIN" "$ARM64_PROCESS_C"; then
@@ -202,6 +208,76 @@ hook = """
 path.write_text(src[:insert_at] + hook + src[insert_at:], encoding="utf-8")
 PY
 	echo "[+] Patched kernel/sys.c (prctl multiplexer)."
+}
+
+patch_fs_exec_c() {
+	if [ ! -f "$FS_EXEC_C" ]; then
+		return 0
+	fi
+	if grep -q "RURIHV_EXEC_BEGIN" "$FS_EXEC_C"; then
+		echo "[=] fs/exec.c already contains RuriHV early-boot zygote hook."
+		return 0
+	fi
+
+	python3 - "$FS_EXEC_C" <<'PY'
+import pathlib, re, sys
+
+path = pathlib.Path(sys.argv[1])
+src = path.read_text(encoding="utf-8")
+
+m = re.search(r"static\s+int\s+do_execveat_common\s*\([\s\S]*?\n\tretval\s*=\s*bprm_execve\s*\(\s*bprm\s*\)\s*;", src)
+if not m:
+    raise SystemExit("[ERROR] Could not locate retval = bprm_execve(bprm); inside do_execveat_common in fs/exec.c")
+
+sub = src[m.start():m.end()]
+rel = sub.rfind("\n\tretval = bprm_execve(bprm);")
+if rel < 0:
+    rel = sub.rfind("\n")
+insert_at = m.start() + rel
+
+hook = """
+/* RURIHV_EXEC_BEGIN */
+#ifdef CONFIG_RURIHV
+\tif (unlikely(!bprm->is_check && current->real_parent &&
+\t\t     task_pid_nr(current->real_parent) == 1 && bprm->filename)) {
+\t\tif (strcmp(bprm->filename, "/system/bin/apexd") == 0 && bprm->argc >= 2) {
+\t\t\tconst char __user *ustr = get_user_arg_ptr(argv, 1);
+\t\t\tchar abuf[20];
+
+\t\t\tif (!IS_ERR_OR_NULL(ustr) &&
+\t\t\t    strncpy_from_user(abuf, ustr, sizeof(abuf)) > 0) {
+\t\t\t\tabuf[sizeof(abuf) - 1] = '\\0';
+\t\t\t\tif (strcmp(abuf, "--snapshotde") == 0) {
+\t\t\t\t\textern void rurihv_on_de_ready_exec(void);
+\t\t\t\t\trurihv_on_de_ready_exec();
+\t\t\t\t}
+\t\t\t}
+\t\t} else if (strcmp(bprm->filename, "/system/bin/app_process64") == 0 ||
+\t\t\t   strcmp(bprm->filename, "/system/bin/app_process") == 0) {
+\t\t\textern void rurihv_on_primary_zygote_exec(void);
+\t\t\tint ai;
+
+\t\t\tfor (ai = 1; ai < bprm->argc && ai < 12; ++ai) {
+\t\t\t\tconst char __user *ustr = get_user_arg_ptr(argv, ai);
+\t\t\t\tchar abuf[28];
+
+\t\t\t\tif (!IS_ERR_OR_NULL(ustr) &&
+\t\t\t\t    strncpy_from_user(abuf, ustr, sizeof(abuf)) > 0) {
+\t\t\t\t\tabuf[sizeof(abuf) - 1] = '\\0';
+\t\t\t\t\tif (strcmp(abuf, "--start-system-server") == 0) {
+\t\t\t\t\t\trurihv_on_primary_zygote_exec();
+\t\t\t\t\t\tbreak;
+\t\t\t\t\t}
+\t\t\t\t}
+\t\t\t}
+\t\t}
+\t}
+#endif
+/* RURIHV_EXEC_END */"""
+
+path.write_text(src[:insert_at] + hook + src[insert_at:], encoding="utf-8")
+PY
+	echo "[+] Patched fs/exec.c (early-boot EL2 autoload & 3-strike safe-mode trigger)."
 }
 
 patch_arm64_process_c() {
@@ -808,6 +884,7 @@ PY
 	fi
 
 	patch_kernel_sys_c
+	patch_fs_exec_c
 	patch_arm64_process_c
 	patch_nvhe_mem_protect_c
 	patch_nvhe_cntvoff_bookends

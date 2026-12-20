@@ -21,7 +21,8 @@
    - 按目标 `PGD` / 冷启动 `UID` 过滤的上下文切换通知（`register_ctx_switch_hook`），空闲态零额外陷入开销。
    - 支持 4 寄存器及 `4032` 字节双向共享页缓冲区的模块 RPC（`register_call_hook` / `RURIHV_PR_EL2_MOD_CALL`）、64 页 Stage-2 物理连续页池、256 槽无锁 SPSC 事件环以及硬件周期级 `CNTVOFF_EL2` 耗时补偿引擎。
 3. **无节点 `prctl` 通信与应用作用域（Scope）**：在原厂 `SELinux Enforcing` 下通过 `prctl(0x52555249)`（`'RURI'`）通信，不创建任何 `/dev` 或 `sysfs` 设备节点，内置内核级应用 UID 授权白名单。
-4. **Compose 管理器、WebUI 容器与静态 CLI**：Material 3 设计的 Android 管理器（`io.rurihv.manager`），支持 `.zip` / `.ko` 模块热安装卸载及 `window.rurihv` 模块 WebUI 面板，配套零依赖静态命令行工具 `rurictl`。
+4. **无 Root 早期启动加载器与连续 3 次启动失败防砖安全模式**：无需任何 Root 管理器或 `/data/adb` 脚本，Direct-Boot 管理器可将已启用的 NS-EL2 `.ko` 模块、`sepolicy.rule` 及伴生生命周期脚本（`post-fs-data.sh` / `service.sh`）同步至内核早期启动包并在 `zygote` 启动前自动加载；连续 **3 次启动失败**（含内核崩溃重启与 `zygote` 连续软重启）自动锁定 **安全模式（Safe Mode）** 并禁用全部模块防止变砖。
+5. **Compose 管理器、WebUI 容器与静态 CLI**：Material 3 设计的 Android 管理器（`io.rurihv.manager`），支持 `.zip` / `.ko` 模块热安装卸载及 `window.rurihv` 模块 WebUI 面板，配套零依赖静态命令行工具 `rurictl`。
 
 ---
 

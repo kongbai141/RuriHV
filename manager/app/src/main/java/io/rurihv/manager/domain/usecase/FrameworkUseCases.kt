@@ -24,6 +24,12 @@ class RefreshFrameworkUseCase(
     suspend operator fun invoke() = repository.refreshAll()
 }
 
+class ClearSafeModeUseCase(
+    private val repository: FrameworkRepository,
+) {
+    suspend operator fun invoke() = repository.clearSafeMode()
+}
+
 class ObserveInstalledModulesUseCase(
     private val repository: FrameworkRepository,
 ) {

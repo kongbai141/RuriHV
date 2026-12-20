@@ -95,6 +95,18 @@ class RuriHvNative {
     }
 
     @Synchronized
+    fun syncBootBundle(bundleBytes: ByteArray): Int {
+        if (!isAvailable || bundleBytes.isEmpty()) return -19
+        return nativeSyncBootBundle(handle, bundleBytes)
+    }
+
+    @Synchronized
+    fun bootGuardCtl(cmd: Int): Int {
+        if (!isAvailable) return -19
+        return nativeBootGuardCtl(handle, cmd)
+    }
+
+    @Synchronized
     fun close() {
         if (handle != 0L) {
             nativeDestroy(handle)
@@ -152,4 +164,15 @@ class RuriHvNative {
         auxInHex: String,
         outCap: Int,
     ): String
+
+    private external fun nativeSyncBootBundle(handle: Long, bundleBytes: ByteArray): Int
+
+    private external fun nativeBootGuardCtl(handle: Long, cmd: Int): Int
+
+    companion object {
+        const val BOOT_CMD_MARK_OK = 1
+        const val BOOT_CMD_CLEAR_SAFE = 2
+        const val BOOT_CMD_GET_STATE = 3
+        const val BOOT_CMD_SIMULATE_STRIKE = 4
+    }
 }
